@@ -19,7 +19,7 @@ This project was built during the Vibe Coding Hackathon using AI tools heavily. 
 ## Prompt log
 
 ### 1. Initial build (Antigravity / AI Studio)
-> [PASTE YOUR FIRST PROMPTS HERE: the problem statement you gave the tool and any follow-up prompts about the extractor, resolver, decide and evidence modules.]
+> I gave Antigravity the Context War problem statement and asked it to build the POST /api/context-war agent (extractor, resolver, decision logic, evidence selection, tests and benchmark). I then continued fixing bugs and building the UI in Google AI Studio. The prompts for those later steps are listed below.
 
 ### 2. Bug-fix prompts (AI Studio)
 Each prompt asked the tool to reproduce the bug first, fix the root cause without hardcoding case IDs or names, run `npm test` and the benchmark, and not change the API output shape.
