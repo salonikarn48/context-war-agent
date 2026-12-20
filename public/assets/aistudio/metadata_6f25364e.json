@@ -1,0 +1,6 @@
+{
+  "name": "Context War API",
+  "description": "Backend API for evaluating campus placement eligibility from conflicting documents with minimal cited evidence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

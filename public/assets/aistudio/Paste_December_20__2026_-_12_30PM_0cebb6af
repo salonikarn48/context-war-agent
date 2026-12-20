@@ -1,0 +1,3724 @@
+===== FILE: src/App.tsx =====
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  BUILT_IN_EXAMPLES,
+  type DocInput,
+  type ExplainResponse,
+} from './ui/examples.ts';
+import { useHashRoute } from './ui/useHashRoute.ts';
+import { AppFooter } from './ui/components/AppFooter.tsx';
+import { CoverPage } from './ui/components/CoverPage.tsx';
+import { HowItWorksPage } from './ui/components/HowItWorksPage.tsx';
+import {
+  WorkbenchPage,
+  type EditableDoc,
+  type ExampleRunRow,
+  type HistoryEntry,
+  type InputMode,
+  type WhatIfSnapshot,
+} from './ui/components/WorkbenchPage.tsx';
+
+let uidCounter = 1;
+function withUid(doc: DocInput): EditableDoc {
+  return { uid: `doc-${uidCounter++}`, id: doc.id, text: doc.text };
+}
+
+function nextDocId(docs: DocInput[]): string {
+  const used = new Set(docs.map((d) => d.id.trim().toUpperCase()));
+  let max = 0;
+  for (const doc of docs) {
+    const match = doc.id.trim().match(/^D(\d+)$/i);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (n > max) max = n;
+    }
+  }
+  let candidate = max + 1;
+  while (used.has(`D${candidate}`)) {
+    candidate++;
+  }
+  return `D${candidate}`;
+}
+
+export const CUSTOM_EXAMPLE_KEY = 'custom';
+
+function matchExampleKey(caseId: string, question: string, docs: DocInput[]): string {
+  const trimmedCaseId = caseId.trim();
+  const trimmedQuestion = question.trim();
+  const match = BUILT_IN_EXAMPLES.find(
+    (ex) =>
+      ex.case_id === trimmedCaseId &&
+      ex.question === trimmedQuestion &&
+      ex.documents.length === docs.length &&
+      ex.documents.every((d, i) => d.id === docs[i].id.trim() && d.text === docs[i].text.trim()),
+  );
+  return match ? match.key : CUSTOM_EXAMPLE_KEY;
+}
+
+function formatTime(date: Date): string {
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function parsePastedPayload(raw: string): {
+  caseId: string;
+  question: string;
+  documents: DocInput[];
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Invalid JSON syntax.';
+    throw new Error(`Could not parse JSON: ${msg}`);
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error('Request body must be a JSON object with question and documents.');
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const rawDocs = obj.documents ?? obj.docs ?? obj.records ?? obj.context;
+  if (!Array.isArray(rawDocs)) {
+    throw new Error('JSON must contain a "documents" (or "docs" / "records" / "context") array.');
+  }
+
+  const documents: DocInput[] = rawDocs.map((item, idx) => {
+    if (typeof item === 'string') {
+      return { id: `D${idx + 1}`, text: item };
+    }
+    if (typeof item !== 'object' || item === null) {
+      return { id: `D${idx + 1}`, text: '' };
+    }
+    const rec = item as Record<string, unknown>;
+    const id = String(rec.id ?? rec.doc_id ?? rec.docId ?? `D${idx + 1}`).trim() || `D${idx + 1}`;
+    const text = String(rec.text ?? rec.content ?? rec.body ?? rec.message ?? '');
+    return { id, text };
+  });
+
+  return {
+    caseId: String(obj.case_id ?? obj.caseId ?? 'pasted-case').trim() || 'pasted-case',
+    question: String(obj.question ?? obj.query ?? ''),
+    documents,
+  };
+}
+
+export default function App() {
+  const { route, navigate } = useHashRoute();
+  const initialDemo = BUILT_IN_EXAMPLES[0];
+
+  const [inputMode, setInputMode] = useState<InputMode>('form');
+  const [selectedExample, setSelectedExample] = useState<string>(initialDemo.key);
+
+  const [caseId, setCaseId] = useState<string>(initialDemo.case_id);
+  const [question, setQuestion] = useState<string>(initialDemo.question);
+  const [documents, setDocuments] = useState<EditableDoc[]>(() =>
+    initialDemo.documents.map((d) => withUid(d)),
+  );
+  const [jsonText, setJsonText] = useState<string>(() =>
+    JSON.stringify(
+      {
+        case_id: initialDemo.case_id,
+        question: initialDemo.question,
+        documents: initialDemo.documents,
+      },
+      null,
+      2,
+    ),
+  );
+  const [jsonError, setJsonError] = useState<string | null>(null);
+
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
+  const [result, setResult] = useState<ExplainResponse | null>(null);
+  const [evaluatedDocs, setEvaluatedDocs] = useState<DocInput[]>([]);
+  const [evaluatedCaseId, setEvaluatedCaseId] = useState<string>(initialDemo.case_id);
+  const [resultVersion, setResultVersion] = useState(0);
+
+  const [previousRun, setPreviousRun] = useState<WhatIfSnapshot | null>(null);
+  const [whatIfTargetId, setWhatIfTargetId] = useState<string | null>(null);
+  const [highlightedDocUid, setHighlightedDocUid] = useState<string | null>(null);
+
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [runningAll, setRunningAll] = useState(false);
+  const [allResults, setAllResults] = useState<ExampleRunRow[] | null>(null);
+
+  const docTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+  const highlightTimerRef = useRef<number | null>(null);
+  const runIdRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const executeEvaluate = useCallback(
+    async (
+      targetCaseId: string,
+      targetQuestion: string,
+      targetDocs: DocInput[],
+      opts?: { recordWhatIf?: boolean },
+    ) => {
+      const cleanedDocs = targetDocs
+        .map((d, idx) => ({
+          id: d.id.trim() || `D${idx + 1}`,
+          text: d.text.trim(),
+        }))
+        .filter((d) => d.text.length > 0);
+
+      setIsEvaluating(true);
+      setEvalError(null);
+      const currentRunId = ++runIdRef.current;
+
+      try {
+        const res = await fetch('/api/context-war/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            case_id: targetCaseId.trim() || 'custom-case',
+            question: targetQuestion.trim(),
+            documents: cleanedDocs,
+          }),
+        });
+
+        if (!res.ok) {
+          throw new Error(`Server returned HTTP ${res.status}.`);
+        }
+
+        const data = (await res.json()) as ExplainResponse;
+        if (currentRunId !== runIdRef.current) return;
+
+        if (opts?.recordWhatIf !== false && result && evaluatedCaseId === targetCaseId) {
+          setPreviousRun({
+            caseId: evaluatedCaseId,
+            decision: result.decision,
+            evidence: result.evidence,
+            documents: evaluatedDocs,
+          });
+        } else {
+          setPreviousRun(null);
+        }
+
+        setResult(data);
+        setEvaluatedDocs(cleanedDocs);
+        setEvaluatedCaseId(targetCaseId);
+        setResultVersion((v) => v + 1);
+
+        const entry: HistoryEntry = {
+          id: `${Date.now()}-${currentRunId}`,
+          timestamp: formatTime(new Date()),
+          caseId: targetCaseId.trim() || 'custom-case',
+          question: targetQuestion.trim(),
+          documents: cleanedDocs.map((d) => ({ ...d })),
+          result: data,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 10));
+      } catch (err) {
+        if (currentRunId !== runIdRef.current) return;
+        setEvalError(
+          err instanceof Error
+            ? `Unable to reach the Context War API: ${err.message}`
+            : 'Network error while contacting the Context War API.',
+        );
+      } finally {
+        if (currentRunId === runIdRef.current) {
+          setIsEvaluating(false);
+        }
+      }
+    },
+    [evaluatedCaseId, evaluatedDocs, result],
+  );
+
+  const handleRunAgent = useCallback(() => {
+    if (inputMode === 'json') {
+      try {
+        const parsed = parsePastedPayload(jsonText);
+        setJsonError(null);
+        setCaseId(parsed.caseId);
+        setQuestion(parsed.question);
+        setDocuments(parsed.documents.map((d) => withUid(d)));
+        setSelectedExample(matchExampleKey(parsed.caseId, parsed.question, parsed.documents));
+        void executeEvaluate(parsed.caseId, parsed.question, parsed.documents);
+      } catch (err) {
+        setJsonError(err instanceof Error ? err.message : 'Invalid JSON payload.');
+      }
+      return;
+    }
+
+    void executeEvaluate(caseId, question, documents);
+  }, [caseId, documents, executeEvaluate, inputMode, jsonText, question]);
+
+  // Global Ctrl+Enter / Cmd+Enter shortcut on the Workbench page
+  useEffect(() => {
+    if (route !== '/workbench') return;
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        handleRunAgent();
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleRunAgent, route]);
+
+  const loadExample = useCallback(
+    (key: string) => {
+      const example = BUILT_IN_EXAMPLES.find((ex) => ex.key === key);
+      if (!example) return;
+      setSelectedExample(key);
+      setCaseId(example.case_id);
+      setQuestion(example.question);
+      const clonedDocs = example.documents.map((d) => ({ ...d }));
+      setDocuments(clonedDocs.map((d) => withUid(d)));
+      setJsonText(
+        JSON.stringify(
+          {
+            case_id: example.case_id,
+            question: example.question,
+            documents: clonedDocs,
+          },
+          null,
+          2,
+        ),
+      );
+      setJsonError(null);
+      setEvalError(null);
+      setWhatIfTargetId(null);
+      setPreviousRun(null);
+      void executeEvaluate(example.case_id, example.question, clonedDocs, { recordWhatIf: false });
+    },
+    [executeEvaluate],
+  );
+
+  const handleTryDemo = useCallback(() => {
+    loadExample(initialDemo.key);
+    navigate('/workbench');
+  }, [initialDemo.key, loadExample, navigate]);
+
+  function handleSwitchMode(mode: InputMode) {
+    if (mode === inputMode) return;
+    if (mode === 'json') {
+      setJsonText(JSON.stringify({ case_id: caseId, question, documents }, null, 2));
+      setJsonError(null);
+      setInputMode('json');
+    } else {
+      try {
+        const parsed = parsePastedPayload(jsonText);
+        setCaseId(parsed.caseId);
+        setQuestion(parsed.question);
+        setDocuments(parsed.documents.map((d) => withUid(d)));
+        setSelectedExample(matchExampleKey(parsed.caseId, parsed.question, parsed.documents));
+        setJsonError(null);
+        setInputMode('form');
+      } catch (err) {
+        setJsonError(err instanceof Error ? err.message : 'Fix JSON before switching back to Form.');
+      }
+    }
+  }
+
+  function updateDocument(index: number, patch: Partial<DocInput>) {
+    setDocuments((prev) => prev.map((d, i) => (i === index ? { ...d, ...patch } : d)));
+  }
+
+  function addDocument() {
+    const newDoc = withUid({ id: nextDocId(documents), text: '' });
+    setDocuments((prev) => [...prev, newDoc]);
+    setWhatIfTargetId(null);
+    setHighlightedDocUid(newDoc.uid);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedDocUid((current) => (current === newDoc.uid ? null : current));
+      highlightTimerRef.current = null;
+    }, 1800);
+  }
+
+  function clearAllDocuments() {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setDocuments([]);
+    setJsonText(JSON.stringify({ case_id: caseId, question, documents: [] }, null, 2));
+    setJsonError(null);
+    setWhatIfTargetId(null);
+    setHighlightedDocUid(null);
+  }
+
+  function removeDocument(index: number) {
+    setDocuments((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  function moveDocument(index: number, direction: -1 | 1) {
+    setDocuments((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(index, 1);
+      copy.splice(target, 0, item);
+      return copy;
+    });
+  }
+
+  function handleWhatIfEdit(docId: string) {
+    setInputMode('form');
+    setWhatIfTargetId(docId);
+    window.setTimeout(() => {
+      const el = docTextareaRefs.current.get(docId);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.focus();
+      }
+    }, 60);
+  }
+
+  function reloadHistoryItem(entry: HistoryEntry) {
+    setCaseId(entry.caseId);
+    setQuestion(entry.question);
+    const cloned = entry.documents.map((d) => ({ ...d }));
+    setDocuments(cloned.map((d) => withUid(d)));
+    setJsonText(
+      JSON.stringify({ case_id: entry.caseId, question: entry.question, documents: cloned }, null, 2),
+    );
+    setInputMode('form');
+    setSelectedExample(matchExampleKey(entry.caseId, entry.question, cloned));
+    setPreviousRun(null);
+    setWhatIfTargetId(null);
+    setEvalError(null);
+    setResult(entry.result);
+    setEvaluatedDocs(cloned);
+    setEvaluatedCaseId(entry.caseId);
+    setResultVersion((v) => v + 1);
+  }
+
+  async function runAllExamples() {
+    setRunningAll(true);
+    setEvalError(null);
+    const rows: ExampleRunRow[] = [];
+
+    for (const ex of BUILT_IN_EXAMPLES) {
+      try {
+        const res = await fetch('/api/context-war/explain', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            case_id: ex.case_id,
+            question: ex.question,
+            documents: ex.documents,
+          }),
+        });
+        const data = (await res.json()) as ExplainResponse;
+        const evidenceMatch =
+          data.evidence.length === ex.expected.evidence.length &&
+          data.evidence.every((id, idx) => id === ex.expected.evidence[idx]);
+        rows.push({
+          key: ex.key,
+          name: ex.name,
+          expectedDecision: ex.expected.decision,
+          expectedEvidence: ex.expected.evidence,
+          actualDecision: data.decision,
+          actualEvidence: data.evidence,
+          passed: data.decision === ex.expected.decision && evidenceMatch,
+        });
+      } catch {
+        rows.push({
+          key: ex.key,
+          name: ex.name,
+          expectedDecision: ex.expected.decision,
+          expectedEvidence: ex.expected.evidence,
+          actualDecision: 'insufficient_info',
+          actualEvidence: [],
+          passed: false,
+        });
+      }
+    }
+
+    setAllResults(rows);
+    setRunningAll(false);
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col overflow-x-hidden bg-[#070B12] text-slate-100">
+      <div className="flex-1">
+        {route === '/workbench' ? (
+          <WorkbenchPage
+            onNavigate={navigate}
+            selectedExample={selectedExample}
+            onSelectExample={loadExample}
+            inputMode={inputMode}
+            onSwitchMode={handleSwitchMode}
+            caseId={caseId}
+            onCaseIdChange={setCaseId}
+            question={question}
+            onQuestionChange={setQuestion}
+            documents={documents}
+            onUpdateDocument={updateDocument}
+            onAddDocument={addDocument}
+            onClearAllDocuments={clearAllDocuments}
+            onRemoveDocument={removeDocument}
+            onMoveDocument={moveDocument}
+            highlightedDocUid={highlightedDocUid}
+            jsonText={jsonText}
+            onJsonTextChange={(val) => {
+              setJsonText(val);
+              setJsonError(null);
+              try {
+                const parsed = parsePastedPayload(val);
+                setSelectedExample(matchExampleKey(parsed.caseId, parsed.question, parsed.documents));
+              } catch {
+                setSelectedExample(CUSTOM_EXAMPLE_KEY);
+              }
+            }}
+            jsonError={jsonError}
+            isEvaluating={isEvaluating}
+            evalError={evalError}
+            onRunAgent={handleRunAgent}
+            result={result}
+            evaluatedDocs={evaluatedDocs}
+            evaluatedCaseId={evaluatedCaseId}
+            resultVersion={resultVersion}
+            previousRun={previousRun}
+            whatIfTargetId={whatIfTargetId}
+            onWhatIfEdit={handleWhatIfEdit}
+            docTextareaRefs={docTextareaRefs}
+            history={history}
+            onReloadHistory={reloadHistoryItem}
+            runningAll={runningAll}
+            onRunAllExamples={() => void runAllExamples()}
+            allResults={allResults}
+            onDismissAllResults={() => setAllResults(null)}
+          />
+        ) : route === '/how-it-works' ? (
+          <HowItWorksPage onNavigate={navigate} onTryDemo={handleTryDemo} />
+        ) : (
+          <CoverPage onNavigate={navigate} onTryDemo={handleTryDemo} />
+        )}
+      </div>
+
+      <AppFooter onNavigate={navigate} />
+    </div>
+  );
+}
+
+
+===== FILE: src/index.css =====
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: #070b12;
+    color: #f1f5f9;
+  }
+
+  body {
+    overflow-x: hidden;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Custom subtle dark scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0b111c;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #243044;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #334155;
+  }
+}
+
+/* Subtle architectural grid background for Cover page */
+.bg-subtle-grid {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+/* Smooth verdict settle transition */
+@keyframes decision-settle {
+  0% {
+    opacity: 0.25;
+    transform: translateY(6px) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-decision-settle {
+  animation: decision-settle 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Hero visual animations (compositor-only: opacity + transform) */
+@keyframes hero-noise-fade {
+  0%, 100% {
+    opacity: 0.18;
+    transform: scale(0.985);
+  }
+  18%, 35% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  55%, 88% {
+    opacity: 0.16;
+    transform: scale(0.975);
+  }
+}
+
+@keyframes hero-proof-glow {
+  0%, 100% {
+    opacity: 0.85;
+    transform: translateY(0);
+    filter: drop-shadow(0 0 0 rgba(16, 185, 129, 0));
+  }
+  40%, 78% {
+    opacity: 1;
+    transform: translateY(-2px);
+    filter: drop-shadow(0 0 12px rgba(16, 185, 129, 0.35));
+  }
+}
+
+@keyframes hero-line-pulse {
+  0%, 100% {
+    opacity: 0.22;
+  }
+  40%, 78% {
+    opacity: 0.92;
+  }
+}
+
+@keyframes hero-verdict-focus {
+  0%, 100% {
+    opacity: 0.9;
+    transform: scale(0.985);
+    filter: drop-shadow(0 0 0 rgba(16, 185, 129, 0));
+  }
+  45%, 82% {
+    opacity: 1;
+    transform: scale(1);
+    filter: drop-shadow(0 0 18px rgba(16, 185, 129, 0.32));
+  }
+}
+
+.hero-noise-card {
+  animation: hero-noise-fade 6.4s ease-in-out infinite;
+}
+
+.hero-proof-card {
+  animation: hero-proof-glow 6.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.hero-connector-line {
+  animation: hero-line-pulse 6.4s ease-in-out infinite;
+}
+
+.hero-verdict-card {
+  animation: hero-verdict-focus 6.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+/* Progressive CSS-only fade-in on scroll (always visible without support) */
+@supports (animation-timeline: view()) {
+  @keyframes section-reveal {
+    from {
+      opacity: 0.4;
+      transform: translateY(14px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .reveal-on-scroll {
+    animation: section-reveal linear both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 35%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-decision-settle,
+  .hero-noise-card,
+  .hero-proof-card,
+  .hero-connector-line,
+  .hero-verdict-card,
+  .reveal-on-scroll {
+    animation: none !important;
+  }
+}
+
+
+===== FILE: src/main.tsx =====
+import {createRoot} from 'react-dom/client';
+import App from './App.tsx';
+import './index.css';
+
+createRoot(document.getElementById('root')!).render(<App />);
+
+
+===== FILE: src/ui/components/AppFooter.tsx =====
+import { Scale } from 'lucide-react';
+import type { AppRoute } from '../useHashRoute.ts';
+
+interface AppFooterProps {
+  onNavigate: (route: AppRoute) => void;
+}
+
+export function AppFooter({ onNavigate }: AppFooterProps) {
+  function handleNav(e: React.MouseEvent<HTMLAnchorElement>, target: AppRoute) {
+    e.preventDefault();
+    onNavigate(target);
+  }
+
+  return (
+    <footer className="border-t border-slate-800/80 bg-[#05080D]">
+      <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-4 px-4 py-8 sm:flex-row sm:px-6 lg:px-8">
+        <a
+          href="#/"
+          onClick={(e) => handleNav(e, '/')}
+          className="inline-flex items-center gap-2.5 text-sm font-semibold text-white transition-colors hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+        >
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+            <Scale className="h-3.5 w-3.5" aria-hidden="true" />
+          </span>
+          Context War
+        </a>
+
+        <p className="text-center text-xs text-slate-400">
+          Context War · Built for the Vibe Coding Hackathon
+        </p>
+
+        <nav aria-label="Footer navigation" className="flex items-center gap-5 text-xs">
+          <a
+            href="#/"
+            onClick={(e) => handleNav(e, '/')}
+            className="text-slate-400 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            Cover
+          </a>
+          <a
+            href="#/workbench"
+            onClick={(e) => handleNav(e, '/workbench')}
+            className="text-slate-400 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            Workbench
+          </a>
+          <a
+            href="#/how-it-works"
+            onClick={(e) => handleNav(e, '/how-it-works')}
+            className="text-slate-400 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            How it works
+          </a>
+        </nav>
+      </div>
+    </footer>
+  );
+}
+
+
+===== FILE: src/ui/components/AuditTrail.tsx =====
+import { useState } from 'react';
+import { PencilLine } from 'lucide-react';
+import type { ConflictEntry, DocInput, ExplainResponse, IgnoredEntry } from '../examples.ts';
+
+type AuditFilter = 'all' | 'cited' | 'ignored' | 'conflicts';
+type DocStatus = 'CITED' | 'LIVE' | 'IGNORED' | 'CONFLICT';
+
+interface AuditTrailProps {
+  documents: DocInput[];
+  result: ExplainResponse;
+  onWhatIfEdit: (docId: string) => void;
+}
+
+interface AuditedDoc {
+  id: string;
+  text: string;
+  status: DocStatus;
+  reasons: string[];
+  reasonCategory: string | null;
+  conflictDetails: string[];
+  liveSummary: string[];
+}
+
+function categorizeIgnoredReason(reasons: string[]): string {
+  const joined = reasons.join(' ').toLowerCase();
+  if (/draft|proposal|tentative|proposed/.test(joined)) return 'Draft';
+  if (/supersed|replaced|withdrawn|expired|newer policy/.test(joined)) return 'Superseded';
+  if (/unofficial|rumou?r|friend|whatsapp|slack|hearsay|noise|blog|telegram/.test(joined)) return 'Unofficial';
+  if (/different student|different drive|duplicate|no relevant/.test(joined)) return 'Irrelevant';
+  return 'Ignored';
+}
+
+export function AuditTrail({ documents, result, onWhatIfEdit }: AuditTrailProps) {
+  const [filter, setFilter] = useState<AuditFilter>('all');
+
+  const citedSet = new Set(result.evidence);
+  const liveByDoc = new Map<string, string[]>();
+  for (const rec of result.live) {
+    const valText =
+      rec.value === null || rec.value === undefined
+        ? ''
+        : Array.isArray(rec.value)
+          ? rec.value.join(', ')
+          : String(rec.value);
+    const label = `${rec.field}${valText !== '' ? ` = ${valText}` : ''}`;
+    const list = liveByDoc.get(rec.id) ?? [];
+    list.push(label);
+    liveByDoc.set(rec.id, list);
+  }
+
+  const ignoredByDoc = new Map<string, IgnoredEntry[]>();
+  for (const item of result.ignored) {
+    const list = ignoredByDoc.get(item.id) ?? [];
+    list.push(item);
+    ignoredByDoc.set(item.id, list);
+  }
+
+  const conflictsByDoc = new Map<string, ConflictEntry[]>();
+  for (const conflict of result.conflicts) {
+    for (const id of conflict.ids) {
+      const list = conflictsByDoc.get(id) ?? [];
+      list.push(conflict);
+      conflictsByDoc.set(id, list);
+    }
+  }
+
+  const audited: AuditedDoc[] = documents.map((doc) => {
+    const isCited = citedSet.has(doc.id);
+    const conflicts = conflictsByDoc.get(doc.id) ?? [];
+    const ignored = ignoredByDoc.get(doc.id) ?? [];
+    const liveSummary = liveByDoc.get(doc.id) ?? [];
+
+    let status: DocStatus;
+    if (conflicts.length > 0) {
+      status = 'CONFLICT';
+    } else if (isCited) {
+      status = 'CITED';
+    } else if (liveSummary.length > 0) {
+      status = 'LIVE';
+    } else {
+      status = 'IGNORED';
+    }
+
+    const uniqueReasons = Array.from(new Set(ignored.map((i) => i.reason)));
+    const finalReasons =
+      uniqueReasons.length > 0
+        ? uniqueReasons
+        : status === 'IGNORED'
+          ? ['Irrelevant — no matching policy or student facts extracted']
+          : [];
+
+    const conflictDetails = conflicts.map(
+      (c) =>
+        `${c.subject} (${c.field}): conflicts with ${c.ids.filter((id) => id !== doc.id).join(', ') || c.ids.join(', ')}`,
+    );
+
+    return {
+      id: doc.id,
+      text: doc.text,
+      status,
+      reasons: finalReasons,
+      reasonCategory: status === 'IGNORED' ? categorizeIgnoredReason(finalReasons) : null,
+      conflictDetails,
+      liveSummary,
+    };
+  });
+
+  const counts = {
+    all: audited.length,
+    cited: audited.filter((d) => d.status === 'CITED').length,
+    ignored: audited.filter((d) => d.status === 'IGNORED').length,
+    conflicts: audited.filter((d) => d.status === 'CONFLICT').length,
+  };
+
+  const visible = audited.filter((doc) => {
+    if (filter === 'all') return true;
+    if (filter === 'cited') return doc.status === 'CITED';
+    if (filter === 'ignored') return doc.status === 'IGNORED';
+    return doc.status === 'CONFLICT';
+  });
+
+  const tabs: Array<{ key: AuditFilter; label: string; count: number }> = [
+    { key: 'all', label: 'All', count: counts.all },
+    { key: 'cited', label: 'Cited', count: counts.cited },
+    { key: 'ignored', label: 'Ignored', count: counts.ignored },
+    { key: 'conflicts', label: 'Conflicts', count: counts.conflicts },
+  ];
+
+  const statusMeta: Record<
+    DocStatus,
+    { label: string; tagClass: string; surfaceClass: string }
+  > = {
+    CITED: {
+      label: 'Cited',
+      tagClass: 'text-emerald-300',
+      surfaceClass:
+        'border-emerald-500/45 bg-emerald-500/[0.08] shadow-sm shadow-emerald-950/30',
+    },
+    LIVE: {
+      label: 'Live',
+      tagClass: 'text-slate-300',
+      surfaceClass: 'border-slate-700/80 bg-slate-900/60',
+    },
+    IGNORED: {
+      label: 'Ignored',
+      tagClass: 'text-slate-400',
+      surfaceClass:
+        'border-slate-800/80 bg-slate-950/50 opacity-70 transition-opacity hover:opacity-100',
+    },
+    CONFLICT: {
+      label: 'Conflict',
+      tagClass: 'text-amber-300',
+      surfaceClass: 'border-amber-500/45 bg-amber-500/[0.08]',
+    },
+  };
+
+  return (
+    <section aria-labelledby="audit-heading" className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h3 id="audit-heading" className="text-sm font-semibold text-slate-100">
+            Audit trail
+          </h3>
+          <p className="text-xs text-slate-400">
+            Every record inspected, cited, dimmed as ignored, or flagged as a conflict.
+          </p>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Filter documents by audit status"
+          className="inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/80 p-1"
+        >
+          {tabs.map((tab) => {
+            const active = filter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setFilter(tab.key)}
+                className={`whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-emerald-400 ${
+                  active
+                    ? 'bg-emerald-500/15 text-emerald-300'
+                    : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+                }`}
+              >
+                {tab.label} · {tab.count}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {visible.length === 0 ? (
+        <p className="rounded-2xl border border-dashed border-slate-800 bg-slate-950/30 px-4 py-8 text-center text-sm text-slate-400">
+          No records match the “{tabs.find((t) => t.key === filter)?.label}” filter.
+        </p>
+      ) : (
+        <div className="space-y-2.5">
+          {visible.map((doc) => {
+            const meta = statusMeta[doc.status];
+            return (
+              <article
+                key={doc.id}
+                className={`rounded-2xl border px-4 py-3.5 transition-colors ${meta.surfaceClass}`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-mono font-semibold text-slate-100 tabular-nums">
+                      {doc.id}
+                    </span>
+                    <span aria-hidden="true" className="text-slate-600">
+                      ·
+                    </span>
+                    <span className={`font-semibold ${meta.tagClass}`}>{meta.label}</span>
+                    {doc.reasonCategory && (
+                      <>
+                        <span aria-hidden="true" className="text-slate-600">
+                          ·
+                        </span>
+                        <span className="text-slate-400">{doc.reasonCategory}</span>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => onWhatIfEdit(doc.id)}
+                    className="inline-flex min-h-[32px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800/80 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  >
+                    <PencilLine className="h-3.5 w-3.5" aria-hidden="true" />
+                    Edit record
+                  </button>
+                </div>
+
+                <p className="mt-2 break-words text-sm leading-relaxed text-slate-200">
+                  {doc.text}
+                </p>
+
+                {doc.liveSummary.length > 0 && (
+                  <p className="mt-2 font-mono text-xs text-emerald-300/80 tabular-nums">
+                    Extracted: {doc.liveSummary.join(' · ')}
+                  </p>
+                )}
+
+                {doc.conflictDetails.length > 0 && (
+                  <p className="mt-2 text-xs font-medium text-amber-300">
+                    Conflict: {doc.conflictDetails.join('; ')}
+                  </p>
+                )}
+
+                {doc.reasons.length > 0 && doc.status !== 'CITED' && (
+                  <p className="mt-2 text-xs text-slate-400">
+                    Reason: {doc.reasons.join('; ')}
+                  </p>
+                )}
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+
+===== FILE: src/ui/components/CoverPage.tsx =====
+import { useState } from 'react';
+import {
+  ArrowRight,
+  FileCheck2,
+  GitCompareArrows,
+  ListChecks,
+  Menu,
+  MessageSquareOff,
+  Scale,
+  X,
+} from 'lucide-react';
+import type { AppRoute } from '../useHashRoute.ts';
+import { HeroVisual } from './HeroVisual.tsx';
+
+interface CoverPageProps {
+  onNavigate: (route: AppRoute) => void;
+  onTryDemo: () => void;
+}
+
+const FEATURES = [
+  {
+    icon: FileCheck2,
+    title: 'Draft vs Final policy',
+    description:
+      'Final placement circulars always win over drafts or proposed thresholds, regardless of date or order.',
+  },
+  {
+    icon: GitCompareArrows,
+    title: 'Corrections replace old records',
+    description:
+      'Official supersession chains resolve to the newest verified record and retire superseded extracts.',
+  },
+  {
+    icon: MessageSquareOff,
+    title: 'Ignores rumours and noise',
+    description:
+      'Unofficial WhatsApp forwards, Slack hearsay, and off-topic messages are filtered out before deciding.',
+  },
+  {
+    icon: ListChecks,
+    title: 'Minimal proof max 5 citations',
+    description:
+      'Returns the smallest distinct set of authoritative record IDs needed to prove the final verdict.',
+  },
+] as const;
+
+export function CoverPage({ onNavigate, onTryDemo }: CoverPageProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  function go(e: React.MouseEvent<HTMLAnchorElement>, route: AppRoute) {
+    e.preventDefault();
+    setMenuOpen(false);
+    onNavigate(route);
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#070B12] text-slate-100">
+      {/* Minimal top bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/85 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+          <a
+            href="#/"
+            onClick={(e) => go(e, '/')}
+            className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 rounded-lg text-base font-semibold tracking-tight text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+          >
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+              <Scale className="h-4 w-4" aria-hidden="true" />
+            </span>
+            Context War
+          </a>
+
+          <nav aria-label="Primary navigation" className="hidden items-center gap-7 md:flex">
+            <a
+              href="#/workbench"
+              onClick={(e) => go(e, '/workbench')}
+              className="whitespace-nowrap shrink-0 text-sm font-medium text-slate-300 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400"
+            >
+              Workbench
+            </a>
+            <a
+              href="#/how-it-works"
+              onClick={(e) => go(e, '/how-it-works')}
+              className="whitespace-nowrap shrink-0 text-sm font-medium text-slate-300 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400"
+            >
+              How it works
+            </a>
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => setMenuOpen((prev) => !prev)}
+            aria-expanded={menuOpen}
+            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800 bg-[#0C121E] text-slate-200 transition-colors hover:border-slate-700 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400 md:hidden"
+          >
+            {menuOpen ? (
+              <X className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+
+        {menuOpen && (
+          <nav
+            aria-label="Mobile navigation"
+            className="border-t border-slate-800/80 bg-[#0A0F19] px-4 py-3 md:hidden"
+          >
+            <div className="flex flex-col gap-1">
+              <a
+                href="#/workbench"
+                onClick={(e) => go(e, '/workbench')}
+                className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                Workbench
+              </a>
+              <a
+                href="#/how-it-works"
+                onClick={(e) => go(e, '/how-it-works')}
+                className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                How it works
+              </a>
+            </div>
+          </nav>
+        )}
+      </header>
+
+      <main className="flex-1">
+        {/* Centered Full-Viewport Hero with subtle grid & radial emerald glow */}
+        <section className="relative overflow-x-clip border-b border-slate-800/80">
+          <div
+            aria-hidden="true"
+            className="bg-subtle-grid pointer-events-none absolute inset-0 -z-20 [mask-image:radial-gradient(ellipse_at_center,black_40%,transparent_80%)]"
+          />
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 -top-28 -z-10 mx-auto h-[540px] max-w-4xl rounded-full bg-emerald-500/[0.11] blur-3xl"
+          />
+
+          <div className="mx-auto flex min-h-[calc(100svh-4rem)] max-w-5xl flex-col items-center justify-center px-4 py-16 text-center sm:px-6 lg:px-8">
+            <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/10 px-3.5 py-1 text-xs font-semibold tracking-wide text-emerald-300">
+              Vibe Coding Hackathon
+            </span>
+
+            <h1 className="mt-7 max-w-4xl text-[clamp(2.75rem,7vw,5.25rem)] font-bold leading-[1.03] tracking-tight text-white">
+              Five records. <span className="text-emerald-400">One verdict.</span>
+            </h1>
+
+            <p className="mt-6 max-w-2xl text-base leading-relaxed text-slate-300 sm:text-lg lg:text-xl">
+              An evidence-first agent that decides campus placement eligibility from a noisy packet
+              of 30 records.
+            </p>
+
+            <div className="mt-10 flex flex-wrap items-center justify-center gap-3.5">
+              <button
+                type="button"
+                onClick={onTryDemo}
+                className="inline-flex min-h-[48px] items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-emerald-500 px-7 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-950/50 transition-colors hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:text-base"
+              >
+                Try the demo
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigate('/workbench')}
+                className="inline-flex min-h-[48px] items-center justify-center whitespace-nowrap rounded-2xl border border-slate-700 bg-[#0C121E]/90 px-7 text-sm font-semibold text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:text-base"
+              >
+                Open workbench
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Animated Packet Visual */}
+        <section aria-label="Evidence filtering preview" className="py-16 sm:py-24">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="mx-auto max-w-2xl text-center">
+              <h2 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
+                Cut through 30 noisy records
+              </h2>
+              <p className="mt-2.5 text-sm leading-relaxed text-slate-400 sm:text-base">
+                Drafts, superseded extracts, and unofficial rumours fade away so only the decisive
+                evidence links to the verdict.
+              </p>
+            </div>
+
+            <div className="mt-10">
+              <HeroVisual />
+            </div>
+          </div>
+        </section>
+
+        {/* 4 Feature Cards */}
+        <section aria-label="Key capabilities" className="border-t border-slate-800/80 py-16 sm:py-20">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
+              {FEATURES.map((feature) => {
+                const Icon = feature.icon;
+                return (
+                  <article
+                    key={feature.title}
+                    className="rounded-2xl border border-slate-800/90 bg-[#0C121E] p-6 shadow-xl shadow-black/25 transition-colors hover:border-slate-700"
+                  >
+                    <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-400">
+                      <Icon className="h-5 w-5" aria-hidden="true" />
+                    </div>
+                    <h3 className="mt-5 text-base font-semibold text-white">{feature.title}</h3>
+                    <p className="mt-2 text-sm leading-relaxed text-slate-400">
+                      {feature.description}
+                    </p>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+
+        {/* Closing Call to Action Band */}
+        <section className="border-t border-slate-800/80 py-16 sm:py-24">
+          <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8">
+            <div className="relative overflow-hidden rounded-2xl border border-emerald-500/30 bg-[#0C121E] px-6 py-12 text-center shadow-2xl shadow-black/35 sm:px-12 sm:py-16">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 -top-24 mx-auto h-56 max-w-lg rounded-full bg-emerald-500/[0.12] blur-3xl"
+              />
+              <h2 className="relative text-2xl font-bold tracking-tight text-white sm:text-4xl">
+                See it decide in seconds
+              </h2>
+              <p className="relative mx-auto mt-3 max-w-xl text-sm leading-relaxed text-slate-300 sm:text-base">
+                Open the workbench to inspect built-in cases, test edits in real time, and verify
+                every cited record ID.
+              </p>
+              <div className="relative mt-8 flex flex-wrap items-center justify-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/workbench')}
+                  className="inline-flex min-h-[46px] items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-emerald-500 px-7 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-950/40 transition-colors hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+                >
+                  Open workbench
+                  <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  );
+}
+
+
+===== FILE: src/ui/components/HeroVisual.tsx =====
+import { CheckCircle2 } from 'lucide-react';
+
+const PROOF_IDS = new Set(['D1', 'D3', 'D5']);
+
+const PACKET_IDS = Array.from({ length: 30 }, (_, i) => `D${i + 1}`);
+
+function cardLabel(id: string): string {
+  if (id === 'D1') return 'Final policy';
+  if (id === 'D3') return 'CGPA 7.2';
+  if (id === 'D5') return '0 backlogs';
+  if (id === 'D2') return 'Draft';
+  if (id === 'D4' || id === 'D14') return 'Rumour';
+  if (id === 'D9' || id === 'D18') return 'Old copy';
+  return 'Noise';
+}
+
+export function HeroVisual() {
+  return (
+    <div
+      className="relative mx-auto w-full max-w-[520px] rounded-2xl border border-slate-800/80 bg-[#0C121E]/90 p-5 shadow-2xl shadow-black/40 sm:p-6"
+      aria-hidden="true"
+    >
+      {/* Top row: subtle label + count */}
+      <div className="mb-4 flex items-center justify-between text-xs text-slate-400">
+        <span className="font-medium text-slate-300">Incoming packet</span>
+        <span className="font-mono tabular-nums text-slate-400">30 records → 3 citations</span>
+      </div>
+
+      {/* 30-document grid stack where noise fades and D1, D3, D5 glow */}
+      <div className="grid grid-cols-6 gap-1.5 sm:gap-2">
+        {PACKET_IDS.map((id, idx) => {
+          const isProof = PROOF_IDS.has(id);
+          const delayMs = isProof ? (id === 'D1' ? 0 : id === 'D3' ? 160 : 320) : (idx * 97) % 1800;
+
+          if (isProof) {
+            return (
+              <div
+                key={id}
+                style={{ animationDelay: `${delayMs}ms` }}
+                className="hero-proof-card relative z-10 flex flex-col justify-between rounded-lg border border-emerald-400/70 bg-emerald-500/15 px-2 py-2 text-emerald-100"
+              >
+                <span className="font-mono text-[11px] font-semibold tracking-tight text-emerald-300 tabular-nums">
+                  {id}
+                </span>
+                <span className="mt-1 truncate text-[9px] font-medium text-emerald-100/90">
+                  {cardLabel(id)}
+                </span>
+              </div>
+            );
+          }
+
+          return (
+            <div
+              key={id}
+              style={{ animationDelay: `${delayMs}ms` }}
+              className="hero-noise-card flex flex-col justify-between rounded-lg border border-slate-800/90 bg-slate-900/70 px-2 py-2 text-slate-500"
+            >
+              <span className="font-mono text-[11px] font-medium tabular-nums">{id}</span>
+              <span className="mt-1 truncate text-[9px] text-slate-600">{cardLabel(id)}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Pure CSS / SVG connector lines converging from the 3 proof cards to the verdict badge */}
+      <div className="relative h-12 w-full">
+        <svg
+          viewBox="0 0 360 48"
+          className="h-full w-full overflow-visible"
+          fill="none"
+          preserveAspectRatio="none"
+        >
+          <path
+            d="M 32 0 C 32 24, 180 18, 180 46"
+            stroke="rgb(52 211 153)"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            className="hero-connector-line"
+          />
+          <path
+            d="M 150 0 C 150 22, 180 22, 180 46"
+            stroke="rgb(52 211 153)"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            className="hero-connector-line"
+            style={{ animationDelay: '160ms' }}
+          />
+          <path
+            d="M 270 0 C 270 24, 180 18, 180 46"
+            stroke="rgb(52 211 153)"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            className="hero-connector-line"
+            style={{ animationDelay: '320ms' }}
+          />
+        </svg>
+      </div>
+
+      {/* Converged Verdict Badge */}
+      <div className="hero-verdict-card flex items-center justify-between gap-3 rounded-xl border border-emerald-500/40 bg-emerald-500/12 px-4 py-3">
+        <div className="flex items-center gap-2.5">
+          <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
+          <div className="leading-tight">
+            <p className="text-[11px] font-medium text-emerald-200/80">Verdict</p>
+            <p className="text-sm font-bold tracking-wide text-emerald-300">ELIGIBLE</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 font-mono text-xs font-semibold tabular-nums">
+          <span className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-emerald-200">
+            D1
+          </span>
+          <span className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-emerald-200">
+            D3
+          </span>
+          <span className="rounded-md border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-emerald-200">
+            D5
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+===== FILE: src/ui/components/HowItWorksPage.tsx =====
+import { useState } from 'react';
+import {
+  ArrowRight,
+  CheckCircle2,
+  FileSearch,
+  ListChecks,
+  Menu,
+  Scale,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import type { AppRoute } from '../useHashRoute.ts';
+
+interface HowItWorksPageProps {
+  onNavigate: (route: AppRoute) => void;
+  onTryDemo: () => void;
+}
+
+const TIMELINE_STEPS = [
+  {
+    number: '1',
+    icon: FileSearch,
+    title: 'Extract facts from every record',
+    description:
+      'Every policy circular, grade sheet, correction notice, and chat message is parsed into structured thresholds, student metrics, dates, source authority, and document references.',
+  },
+  {
+    number: '2',
+    icon: ShieldCheck,
+    title: 'Resolve authority',
+    description:
+      'Final policies beat drafts regardless of date or document order, official corrections replace older records across supersession chains, and rumours or unofficial messages are ignored.',
+  },
+  {
+    number: '3',
+    icon: Scale,
+    title: 'Decide with disqualifier-first logic',
+    description:
+      'A single proven disqualifier is enough to return ineligible immediately. Otherwise, missing authoritative facts or unresolved equal-authority conflicts produce insufficient_info.',
+  },
+  {
+    number: '4',
+    icon: ListChecks,
+    title: 'Select the minimal proof, max 5 citations',
+    description:
+      'Only the smallest distinct set of live authoritative document IDs needed to prove the verdict is returned—between 1 and 5 IDs, with zero duplicates or noise.',
+  },
+] as const;
+
+export function HowItWorksPage({ onNavigate, onTryDemo }: HowItWorksPageProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  function go(e: React.MouseEvent<HTMLAnchorElement>, route: AppRoute) {
+    e.preventDefault();
+    setMenuOpen(false);
+    onNavigate(route);
+  }
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#070B12] text-slate-100">
+      {/* Consistent Top Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/85 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
+          <a
+            href="#/"
+            onClick={(e) => go(e, '/')}
+            className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 rounded-lg text-base font-semibold tracking-tight text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+          >
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+              <Scale className="h-4 w-4" aria-hidden="true" />
+            </span>
+            Context War
+          </a>
+
+          <nav aria-label="Primary navigation" className="hidden items-center gap-7 md:flex">
+            <a
+              href="#/"
+              onClick={(e) => go(e, '/')}
+              className="whitespace-nowrap shrink-0 text-sm font-medium text-slate-300 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400"
+            >
+              Cover
+            </a>
+            <a
+              href="#/workbench"
+              onClick={(e) => go(e, '/workbench')}
+              className="whitespace-nowrap shrink-0 text-sm font-medium text-slate-300 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400"
+            >
+              Workbench
+            </a>
+            <a
+              href="#/how-it-works"
+              aria-current="page"
+              onClick={(e) => go(e, '/how-it-works')}
+              className="whitespace-nowrap shrink-0 text-sm font-semibold text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-emerald-400"
+            >
+              How it works
+            </a>
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => setMenuOpen((prev) => !prev)}
+            aria-expanded={menuOpen}
+            aria-label={menuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800 bg-[#0C121E] text-slate-200 transition-colors hover:border-slate-700 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400 md:hidden"
+          >
+            {menuOpen ? (
+              <X className="h-5 w-5" aria-hidden="true" />
+            ) : (
+              <Menu className="h-5 w-5" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+
+        {menuOpen && (
+          <nav
+            aria-label="Mobile navigation"
+            className="border-t border-slate-800/80 bg-[#0A0F19] px-4 py-3 md:hidden"
+          >
+            <div className="flex flex-col gap-1">
+              <a
+                href="#/"
+                onClick={(e) => go(e, '/')}
+                className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                Cover
+              </a>
+              <a
+                href="#/workbench"
+                onClick={(e) => go(e, '/workbench')}
+                className="rounded-xl px-3 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                Workbench
+              </a>
+              <a
+                href="#/how-it-works"
+                aria-current="page"
+                onClick={(e) => go(e, '/how-it-works')}
+                className="rounded-xl bg-emerald-500/15 px-3 py-2.5 text-sm font-semibold text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                How it works
+              </a>
+            </div>
+          </nav>
+        )}
+      </header>
+
+      <main className="mx-auto w-full max-w-4xl flex-1 px-4 py-12 sm:px-6 sm:py-16 lg:px-8">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight text-white sm:text-5xl">
+            How it works
+          </h1>
+          <p className="mt-3 max-w-2xl text-base leading-relaxed text-slate-300 sm:text-lg">
+            Every placement packet runs through four auditable stages so the verdict is backed by
+            minimal, high-authority evidence.
+          </p>
+        </div>
+
+        {/* Vertical Timeline of 4 Steps */}
+        <ol className="relative mt-12 space-y-6 before:absolute before:bottom-6 before:left-6 before:top-6 before:w-px before:bg-slate-800">
+          {TIMELINE_STEPS.map((step) => {
+            const Icon = step.icon;
+            return (
+              <li key={step.number} className="relative flex gap-5 sm:gap-7">
+                <div className="relative z-10 flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-emerald-500/35 bg-[#0C121E] font-mono text-sm font-bold text-emerald-400 tabular-nums shadow-lg shadow-black/30">
+                  {step.number}
+                </div>
+
+                <article className="flex-1 rounded-2xl border border-slate-800 bg-[#0C121E] p-5 shadow-xl shadow-black/25 sm:p-6">
+                  <div className="flex items-center gap-2.5">
+                    <Icon className="h-5 w-5 shrink-0 text-emerald-400" aria-hidden="true" />
+                    <h2 className="text-lg font-semibold text-white">{step.title}</h2>
+                  </div>
+                  <p className="mt-2.5 text-sm leading-relaxed text-slate-300 sm:text-[15px]">
+                    {step.description}
+                  </p>
+                </article>
+              </li>
+            );
+          })}
+        </ol>
+
+        {/* Worked Example Before/After Card (Nexa / Asha Demo) */}
+        <section aria-labelledby="worked-example-heading" className="mt-14">
+          <h2 id="worked-example-heading" className="text-xl font-bold tracking-tight text-white">
+            Worked example: Nexa / Asha
+          </h2>
+          <p className="mt-1.5 text-sm text-slate-400">
+            Question: “Is Asha eligible for Nexa?”
+          </p>
+
+          <div className="mt-5 grid grid-cols-1 gap-4 rounded-2xl border border-slate-800 bg-[#0C121E] p-5 shadow-2xl shadow-black/30 md:grid-cols-12 md:items-center sm:p-6">
+            {/* Before */}
+            <div className="rounded-2xl border border-slate-800 bg-[#070B12] p-4 md:col-span-5">
+              <p className="text-xs font-semibold text-slate-400">Before · Noisy packet</p>
+              <p className="mt-1.5 font-mono text-2xl font-bold text-white tabular-nums">
+                30 records in
+              </p>
+              <ul className="mt-3 space-y-1.5 text-xs text-slate-400">
+                <li>• D1: Final Nexa policy (CGPA ≥ 7.0, 0 backlogs)</li>
+                <li>• D2: Draft policy (CGPA ≥ 7.5) — ignored</li>
+                <li>• D3: Official record (Asha CGPA 7.2)</li>
+                <li>• D5: Official record (Asha 0 active backlogs)</li>
+                <li>• D4, D6–D30: Rumours, noise, unrelated drives</li>
+              </ul>
+            </div>
+
+            <div className="flex items-center justify-center md:col-span-2">
+              <div className="flex h-10 w-10 items-center justify-center rounded-full border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+                <ArrowRight className="h-5 w-5 rotate-90 md:rotate-0" aria-hidden="true" />
+              </div>
+            </div>
+
+            {/* After */}
+            <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/[0.08] p-4 md:col-span-5">
+              <p className="text-xs font-semibold text-emerald-300">After · Minimal proof</p>
+              <div className="mt-2 flex items-center gap-2.5">
+                <CheckCircle2 className="h-7 w-7 shrink-0 text-emerald-400" aria-hidden="true" />
+                <p className="text-2xl font-bold tracking-tight text-emerald-300">eligible</p>
+              </div>
+              <p className="mt-2 text-xs text-slate-200 tabular-nums">
+                3 cited records out of 30:
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-xs font-semibold">
+                <span className="rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-emerald-200">
+                  D1
+                </span>
+                <span className="rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-emerald-200">
+                  D3
+                </span>
+                <span className="rounded-lg border border-emerald-400/45 bg-emerald-500/15 px-2.5 py-1 text-emerald-200">
+                  D5
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Bottom CTA */}
+        <div className="mt-12 flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-[#0C121E] px-6 py-6">
+          <div>
+            <p className="text-base font-semibold text-white">Ready to test it live?</p>
+            <p className="mt-0.5 text-sm text-slate-400">
+              Jump straight into the workbench with the Nexa / Asha packet preloaded.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onTryDemo}
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 whitespace-nowrap rounded-2xl bg-emerald-500 px-6 text-sm font-semibold text-slate-950 shadow-lg shadow-emerald-950/40 transition-colors hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+          >
+            Try the demo
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+
+===== FILE: src/ui/components/JsonBlocks.tsx =====
+import { useState } from 'react';
+import { Check, ChevronDown, Copy } from 'lucide-react';
+import type { ExplainResponse } from '../examples.ts';
+
+interface JsonBlocksProps {
+  result: ExplainResponse;
+}
+
+export function JsonBlocks({ result }: JsonBlocksProps) {
+  const [openJudge, setOpenJudge] = useState(false);
+  const [openExplain, setOpenExplain] = useState(false);
+  const [copiedJudge, setCopiedJudge] = useState(false);
+  const [copiedExplain, setCopiedExplain] = useState(false);
+
+  const judgePayload = {
+    decision: result.decision,
+    evidence: result.evidence,
+  };
+
+  const judgeJson = JSON.stringify(judgePayload, null, 2);
+  const explainJson = JSON.stringify(result, null, 2);
+
+  async function copyText(text: string, which: 'judge' | 'explain') {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (which === 'judge') {
+        setCopiedJudge(true);
+        window.setTimeout(() => setCopiedJudge(false), 1800);
+      } else {
+        setCopiedExplain(true);
+        window.setTimeout(() => setCopiedExplain(false), 1800);
+      }
+    } catch {
+      if (which === 'judge') setCopiedJudge(false);
+      else setCopiedExplain(false);
+    }
+  }
+
+  return (
+    <section
+      aria-label="Raw JSON outputs"
+      className="divide-y divide-slate-800/80 overflow-hidden rounded-2xl border border-slate-800 bg-[#0B111C]"
+    >
+      <div>
+        <div className="flex items-center justify-between gap-2 px-4 py-3">
+          <button
+            type="button"
+            aria-expanded={openJudge}
+            onClick={() => setOpenJudge((prev) => !prev)}
+            className="flex flex-1 items-center gap-2 text-left text-xs font-semibold text-slate-200 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            <ChevronDown
+              className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                openJudge ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
+            Judge response JSON (exact contract)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void copyText(judgeJson, 'judge')}
+            className="inline-flex min-h-[32px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            {copiedJudge ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                Copied
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                Copy
+              </>
+            )}
+          </button>
+        </div>
+
+        {openJudge && (
+          <pre className="overflow-x-auto border-t border-slate-800/80 bg-[#06090F] px-4 py-3.5 font-mono text-xs leading-relaxed text-emerald-200/90">
+            {judgeJson}
+          </pre>
+        )}
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between gap-2 px-4 py-3">
+          <button
+            type="button"
+            aria-expanded={openExplain}
+            onClick={() => setOpenExplain((prev) => !prev)}
+            className="flex flex-1 items-center gap-2 text-left text-xs font-semibold text-slate-200 transition-colors hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            <ChevronDown
+              className={`h-4 w-4 shrink-0 text-slate-400 transition-transform duration-150 ${
+                openExplain ? 'rotate-180' : ''
+              }`}
+              aria-hidden="true"
+            />
+            Full explain response JSON
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void copyText(explainJson, 'explain')}
+            className="inline-flex min-h-[32px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors hover:border-slate-600 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-emerald-400"
+          >
+            {copiedExplain ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                Copied
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+                Copy
+              </>
+            )}
+          </button>
+        </div>
+
+        {openExplain && (
+          <pre className="overflow-x-auto border-t border-slate-800/80 bg-[#06090F] px-4 py-3.5 font-mono text-xs leading-relaxed text-slate-300">
+            {explainJson}
+          </pre>
+        )}
+      </div>
+    </section>
+  );
+}
+
+
+===== FILE: src/ui/components/WorkbenchPage.tsx =====
+import { useEffect, useRef, useState, type RefObject } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  FileText,
+  Loader2,
+  Menu,
+  Play,
+  Plus,
+  RotateCcw,
+  Scale,
+  Trash2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  BUILT_IN_EXAMPLES,
+  buildExplanationSentence,
+  type CaseExample,
+  type Decision,
+  type DocInput,
+  type ExplainResponse,
+} from '../examples.ts';
+import type { AppRoute } from '../useHashRoute.ts';
+import { AuditTrail } from './AuditTrail.tsx';
+import { JsonBlocks } from './JsonBlocks.tsx';
+
+export type InputMode = 'form' | 'json';
+export type ResultTab = 'evidence' | 'audit' | 'json';
+
+export interface EditableDoc extends DocInput {
+  uid: string;
+}
+
+export interface HistoryEntry {
+  id: string;
+  timestamp: string;
+  caseId: string;
+  question: string;
+  documents: DocInput[];
+  result: ExplainResponse;
+}
+
+export interface WhatIfSnapshot {
+  caseId: string;
+  decision: Decision;
+  evidence: string[];
+  documents: DocInput[];
+}
+
+export interface ExampleRunRow {
+  key: string;
+  name: string;
+  expectedDecision: Decision;
+  expectedEvidence: string[];
+  actualDecision: Decision;
+  actualEvidence: string[];
+  passed: boolean;
+}
+
+interface WorkbenchPageProps {
+  onNavigate: (route: AppRoute) => void;
+  selectedExample: string;
+  onSelectExample: (key: string) => void;
+  inputMode: InputMode;
+  onSwitchMode: (mode: InputMode) => void;
+  caseId: string;
+  onCaseIdChange: (value: string) => void;
+  question: string;
+  onQuestionChange: (value: string) => void;
+  documents: EditableDoc[];
+  onUpdateDocument: (index: number, patch: Partial<DocInput>) => void;
+  onAddDocument: () => void;
+  onClearAllDocuments: () => void;
+  onRemoveDocument: (index: number) => void;
+  onMoveDocument: (index: number, direction: -1 | 1) => void;
+  highlightedDocUid: string | null;
+  jsonText: string;
+  onJsonTextChange: (value: string) => void;
+  jsonError: string | null;
+  isEvaluating: boolean;
+  evalError: string | null;
+  onRunAgent: () => void;
+  result: ExplainResponse | null;
+  evaluatedDocs: DocInput[];
+  evaluatedCaseId: string;
+  resultVersion: number;
+  previousRun: WhatIfSnapshot | null;
+  whatIfTargetId: string | null;
+  onWhatIfEdit: (docId: string) => void;
+  docTextareaRefs: RefObject<Map<string, HTMLTextAreaElement>>;
+  history: HistoryEntry[];
+  onReloadHistory: (entry: HistoryEntry) => void;
+  runningAll: boolean;
+  onRunAllExamples: () => void;
+  allResults: ExampleRunRow[] | null;
+  onDismissAllResults: () => void;
+}
+
+function getDecisionStyle(decision: Decision) {
+  if (decision === 'eligible') {
+    return {
+      label: 'ELIGIBLE',
+      icon: CheckCircle2,
+      container: 'border-emerald-500/45 bg-emerald-500/[0.09] text-emerald-100',
+      badge: 'text-emerald-300',
+      chip: 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200',
+    };
+  }
+  if (decision === 'ineligible') {
+    return {
+      label: 'INELIGIBLE',
+      icon: XCircle,
+      container: 'border-rose-500/45 bg-rose-500/[0.09] text-rose-100',
+      badge: 'text-rose-300',
+      chip: 'border-rose-500/45 bg-rose-500/15 text-rose-200',
+    };
+  }
+  return {
+    label: 'INSUFFICIENT INFO',
+    icon: AlertTriangle,
+    container: 'border-amber-500/45 bg-amber-500/[0.09] text-amber-100',
+    badge: 'text-amber-300',
+    chip: 'border-amber-500/45 bg-amber-500/15 text-amber-200',
+  };
+}
+
+export function WorkbenchPage(props: WorkbenchPageProps) {
+  const {
+    onNavigate,
+    selectedExample,
+    onSelectExample,
+    inputMode,
+    onSwitchMode,
+    caseId,
+    onCaseIdChange,
+    question,
+    onQuestionChange,
+    documents,
+    onUpdateDocument,
+    onAddDocument,
+    onClearAllDocuments,
+    onRemoveDocument,
+    onMoveDocument,
+    highlightedDocUid,
+    jsonText,
+    onJsonTextChange,
+    jsonError,
+    isEvaluating,
+    evalError,
+    onRunAgent,
+    result,
+    evaluatedDocs,
+    evaluatedCaseId,
+    resultVersion,
+    previousRun,
+    whatIfTargetId,
+    onWhatIfEdit,
+    docTextareaRefs,
+    history,
+    onReloadHistory,
+    runningAll,
+    onRunAllExamples,
+    allResults,
+    onDismissAllResults,
+  } = props;
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [resultTab, setResultTab] = useState<ResultTab>('evidence');
+  const [historyOpen, setHistoryOpen] = useState(true);
+  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const uidTextareaRefs = useRef<Map<string, HTMLTextAreaElement>>(new Map());
+
+  useEffect(() => {
+    if (!highlightedDocUid) return;
+    const frame = window.requestAnimationFrame(() => {
+      const cardEl = cardRefs.current.get(highlightedDocUid);
+      const textareaEl = uidTextareaRefs.current.get(highlightedDocUid);
+      if (cardEl) {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      if (textareaEl) {
+        textareaEl.focus({ preventScroll: true });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [highlightedDocUid]);
+
+  function go(e: React.MouseEvent<HTMLAnchorElement>, route: AppRoute) {
+    e.preventDefault();
+    setMenuOpen(false);
+    onNavigate(route);
+  }
+
+  const docTextById = new Map(evaluatedDocs.map((d) => [d.id, d.text]));
+  const decisionMeta = result ? getDecisionStyle(result.decision) : null;
+  const DecisionIcon = decisionMeta?.icon ?? AlertTriangle;
+  const activeExampleObj: CaseExample | undefined = BUILT_IN_EXAMPLES.find(
+    (e) => e.case_id === evaluatedCaseId,
+  );
+
+  const expectedMatches =
+    result && activeExampleObj
+      ? result.decision === activeExampleObj.expected.decision &&
+        result.evidence.length === activeExampleObj.expected.evidence.length &&
+        result.evidence.every((id, idx) => id === activeExampleObj.expected.evidence[idx])
+      : false;
+
+  const showWhatIfDiff =
+    result !== null &&
+    previousRun !== null &&
+    previousRun.caseId === evaluatedCaseId &&
+    (previousRun.decision !== result.decision ||
+      previousRun.evidence.join(',') !== result.evidence.join(','));
+
+  const changedDocIds = showWhatIfDiff
+    ? evaluatedDocs
+        .filter((doc) => {
+          const old = previousRun?.documents.find((p) => p.id === doc.id);
+          return !old || old.text !== doc.text;
+        })
+        .map((d) => d.id)
+    : [];
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#070B12] text-slate-100">
+      {/* Sticky Top App Bar */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070B12]/90 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-3 px-4 sm:px-6 lg:px-8">
+          {/* Left: Logo + Breadcrumb */}
+          <div className="flex min-w-0 items-center gap-2.5">
+            <a
+              href="#/"
+              onClick={(e) => go(e, '/')}
+              className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-lg text-sm font-semibold tracking-tight text-white transition-colors hover:text-emerald-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:text-base"
+            >
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
+                <Scale className="h-4 w-4" aria-hidden="true" />
+              </span>
+              <span className="hidden sm:inline">Context War</span>
+            </a>
+
+            <ChevronRight className="h-4 w-4 shrink-0 text-slate-600" aria-hidden="true" />
+            <span className="truncate text-sm font-medium text-slate-300">Workbench</span>
+          </div>
+
+          {/* Right: Controls + Always-visible Run agent */}
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="hidden w-52 lg:block">
+              <label htmlFor="header-example-select" className="sr-only">
+                Example case
+              </label>
+              <select
+                id="header-example-select"
+                value={selectedExample}
+                onChange={(e) => onSelectExample(e.target.value)}
+                className="min-h-[38px] w-full rounded-xl border border-slate-700 bg-[#0C121E] px-3 py-1.5 text-xs font-medium text-slate-100 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                {selectedExample === 'custom' && (
+                  <option value="custom">Custom case</option>
+                )}
+                {BUILT_IN_EXAMPLES.map((ex) => (
+                  <option key={ex.key} value={ex.key}>
+                    {ex.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={onRunAllExamples}
+              disabled={runningAll}
+              className="hidden min-h-[38px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border border-slate-700 bg-[#0C121E] px-3 text-xs font-semibold text-slate-100 transition-colors hover:border-slate-600 hover:bg-slate-800/80 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-emerald-400 md:inline-flex"
+            >
+              {runningAll ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" aria-hidden="true" />
+              ) : (
+                <Play className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+              )}
+              {runningAll ? 'Running…' : 'Run all examples'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onRunAgent}
+              disabled={isEvaluating}
+              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl bg-emerald-500 px-3.5 text-xs font-semibold text-slate-950 shadow-sm shadow-emerald-950/50 transition-colors hover:bg-emerald-400 disabled:opacity-65 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400 sm:px-4 sm:text-sm"
+            >
+              {isEvaluating ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  Running…
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  Run agent
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen((prev) => !prev)}
+              aria-expanded={menuOpen}
+              aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-slate-800 bg-[#0C121E] text-slate-200 transition-colors hover:border-slate-700 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+            >
+              {menuOpen ? (
+                <X className="h-4 w-4" aria-hidden="true" />
+              ) : (
+                <Menu className="h-4 w-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Mobile / Tablet Quick Example Bar */}
+        <div className="flex items-center gap-2 border-t border-slate-800/70 bg-[#0A0F19] px-4 py-2 sm:px-6 lg:hidden">
+          <div className="min-w-0 flex-1">
+            <label htmlFor="mobile-example-select" className="sr-only">
+              Example case
+            </label>
+            <select
+              id="mobile-example-select"
+              value={selectedExample}
+              onChange={(e) => onSelectExample(e.target.value)}
+              className="min-h-[36px] w-full rounded-xl border border-slate-700 bg-[#070B12] px-2.5 py-1 text-xs font-medium text-slate-100 focus-visible:outline-2 focus-visible:outline-emerald-400"
+            >
+              {selectedExample === 'custom' && (
+                <option value="custom">Custom case</option>
+              )}
+              {BUILT_IN_EXAMPLES.map((ex) => (
+                <option key={ex.key} value={ex.key}>
+                  {ex.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button
+            type="button"
+            onClick={onRunAllExamples}
+            disabled={runningAll}
+            className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap shrink-0 rounded-xl border border-slate-700 bg-[#0C121E] px-3 text-xs font-semibold text-slate-100 transition-colors hover:bg-slate-800 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-emerald-400 md:hidden"
+          >
+            {runningAll ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" aria-hidden="true" />
+            ) : (
+              <Play className="h-3 w-3 text-emerald-400" aria-hidden="true" />
+            )}
+            Run all
+          </button>
+        </div>
+
+        {/* Collapsible Navigation Menu */}
+        {menuOpen && (
+          <nav
+            aria-label="Workspace navigation"
+            className="border-t border-slate-800/80 bg-[#0A0F19] px-4 py-3 sm:px-6 lg:px-8"
+          >
+            <div className="mx-auto flex max-w-7xl flex-col gap-1 sm:flex-row sm:items-center sm:gap-2">
+              <a
+                href="#/"
+                onClick={(e) => go(e, '/')}
+                className="rounded-xl px-3 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                Cover
+              </a>
+              <a
+                href="#/workbench"
+                aria-current="page"
+                onClick={(e) => go(e, '/workbench')}
+                className="rounded-xl bg-emerald-500/15 px-3 py-2 text-sm font-semibold text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                Workbench
+              </a>
+              <a
+                href="#/how-it-works"
+                onClick={(e) => go(e, '/how-it-works')}
+                className="rounded-xl px-3 py-2 text-sm font-medium text-slate-200 transition-colors hover:bg-slate-800/70 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                How it works
+              </a>
+            </div>
+          </nav>
+        )}
+      </header>
+
+      {/* Main Wide Workbench Layout */}
+      <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
+          {/* LEFT COLUMN (~5/12): Roomy Case Inputs + Collapsible Run History */}
+          <div className="space-y-5 lg:col-span-5">
+            <section
+              aria-label="Case input panel"
+              className="rounded-2xl border border-slate-800 bg-[#0C121E] p-4 shadow-xl shadow-black/25 sm:p-5"
+            >
+              {/* Form / Paste JSON toggle */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-4">
+                <div
+                  role="tablist"
+                  aria-label="Input mode"
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-800 bg-[#070B12] p-1"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={inputMode === 'form'}
+                    onClick={() => onSwitchMode('form')}
+                    className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                      inputMode === 'form'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Form
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={inputMode === 'json'}
+                    onClick={() => onSwitchMode('json')}
+                    className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                      inputMode === 'json'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Paste JSON
+                  </button>
+                </div>
+
+                <span className="hidden text-xs text-slate-500 sm:inline">Ctrl+Enter to run</span>
+              </div>
+
+              {inputMode === 'form' ? (
+                <div className="mt-4 space-y-5">
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="case-id-input"
+                        className="mb-1.5 block text-xs font-semibold text-slate-300"
+                      >
+                        Case ID
+                      </label>
+                      <input
+                        id="case-id-input"
+                        type="text"
+                        value={caseId}
+                        onChange={(e) => onCaseIdChange(e.target.value)}
+                        placeholder="demo-nexa-asha"
+                        className="min-h-[40px] w-full rounded-xl border border-slate-700/90 bg-[#070B12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="question-input"
+                        className="mb-1.5 block text-xs font-semibold text-slate-300"
+                      >
+                        Question
+                      </label>
+                      <input
+                        id="question-input"
+                        type="text"
+                        value={question}
+                        onChange={(e) => onQuestionChange(e.target.value)}
+                        placeholder="Is Asha eligible for Nexa?"
+                        className="min-h-[40px] w-full rounded-xl border border-slate-700/90 bg-[#070B12] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Roomy Records Editor — grows naturally with the page, no inner scroll box */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-300 tabular-nums">
+                        Records ({documents.length})
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={onClearAllDocuments}
+                          disabled={documents.length === 0}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-700 bg-[#0F1623] px-2.5 py-1 text-xs font-semibold text-slate-300 transition-colors hover:border-rose-500/50 hover:bg-rose-500/10 hover:text-rose-200 disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          Clear all records
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onAddDocument}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-200 transition-colors hover:border-emerald-400 hover:bg-emerald-500/20 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+                        >
+                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                          Add record
+                        </button>
+                      </div>
+                    </div>
+
+                    {documents.length === 0 ? (
+                      <div className="rounded-2xl border border-dashed border-slate-700 px-4 py-8 text-center text-sm text-slate-400">
+                        No records yet. Click Add record or pick an example above.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {documents.map((doc, idx) => {
+                          const isTarget = whatIfTargetId === doc.id;
+                          const isHighlighted = highlightedDocUid === doc.uid;
+                          return (
+                            <div
+                              key={doc.uid}
+                              ref={(el) => {
+                                if (el) {
+                                  cardRefs.current.set(doc.uid, el);
+                                } else {
+                                  cardRefs.current.delete(doc.uid);
+                                }
+                              }}
+                              className={`rounded-2xl border p-3 transition-all duration-300 ${
+                                isHighlighted
+                                  ? 'border-emerald-400 bg-emerald-500/15 ring-2 ring-emerald-400/50 shadow-lg shadow-emerald-950/50'
+                                  : isTarget
+                                    ? 'border-emerald-500/60 bg-emerald-500/[0.06]'
+                                    : 'border-slate-800 bg-[#0F1623]/90'
+                              }`}
+                            >
+                              <div className="mb-2 flex items-center justify-between gap-2">
+                                <input
+                                  type="text"
+                                  value={doc.id}
+                                  aria-label={`Record ${idx + 1} ID`}
+                                  onChange={(e) => onUpdateDocument(idx, { id: e.target.value })}
+                                  className="w-20 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 font-mono text-xs font-semibold text-emerald-300 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                                />
+                                <div className="flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => onMoveDocument(idx, -1)}
+                                    disabled={idx === 0}
+                                    aria-label={`Move ${doc.id} up`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                                  >
+                                    <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onMoveDocument(idx, 1)}
+                                    disabled={idx === documents.length - 1}
+                                    aria-label={`Move ${doc.id} down`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-800 hover:text-white disabled:opacity-35 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                                  >
+                                    <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onRemoveDocument(idx)}
+                                    aria-label={`Remove ${doc.id}`}
+                                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-rose-400 transition-colors hover:bg-rose-500/15 hover:text-rose-300 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <textarea
+                                ref={(el) => {
+                                  if (el) {
+                                    docTextareaRefs.current.set(doc.id, el);
+                                    uidTextareaRefs.current.set(doc.uid, el);
+                                  } else {
+                                    docTextareaRefs.current.delete(doc.id);
+                                    uidTextareaRefs.current.delete(doc.uid);
+                                  }
+                                }}
+                                rows={2}
+                                value={doc.text}
+                                aria-label={`Record ${doc.id} text`}
+                                onChange={(e) => onUpdateDocument(idx, { text: e.target.value })}
+                                placeholder="Enter policy circular, student record, correction, or message…"
+                                className="w-full resize-y rounded-xl border border-slate-700/80 bg-[#070B12] px-3 py-2 text-sm leading-relaxed text-slate-100 placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-4 space-y-2.5">
+                  <label
+                    htmlFor="paste-json-textarea"
+                    className="block text-xs font-semibold text-slate-300"
+                  >
+                    Request body JSON
+                  </label>
+                  <textarea
+                    id="paste-json-textarea"
+                    rows={18}
+                    value={jsonText}
+                    onChange={(e) => onJsonTextChange(e.target.value)}
+                    spellCheck={false}
+                    className="w-full resize-y rounded-xl border border-slate-700 bg-[#070B12] p-3 font-mono text-xs leading-relaxed text-slate-100 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  />
+                  {jsonError && (
+                    <p role="alert" className="text-xs font-medium text-rose-400">
+                      {jsonError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+
+            {/* Collapsible Run History */}
+            <section
+              aria-label="Recent run history"
+              className="overflow-hidden rounded-2xl border border-slate-800 bg-[#0C121E] shadow-lg shadow-black/20"
+            >
+              <button
+                type="button"
+                aria-expanded={historyOpen}
+                onClick={() => setHistoryOpen((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 px-5 py-4 text-left transition-colors hover:bg-slate-800/30 focus-visible:outline-2 focus-visible:outline-emerald-400"
+              >
+                <span className="inline-flex items-center gap-2 text-sm font-semibold text-slate-100">
+                  <Clock className="h-4 w-4 text-slate-400" aria-hidden="true" />
+                  Run history
+                </span>
+                <span className="inline-flex items-center gap-2 text-xs text-slate-400 tabular-nums">
+                  {history.length} / 10
+                  <ChevronDown
+                    className={`h-4 w-4 transition-transform duration-150 ${
+                      historyOpen ? 'rotate-180' : ''
+                    }`}
+                    aria-hidden="true"
+                  />
+                </span>
+              </button>
+
+              {historyOpen && (
+                <div className="border-t border-slate-800/80 px-5 pb-4 pt-3">
+                  {history.length === 0 ? (
+                    <p className="text-xs text-slate-400">
+                      Your last 10 runs will appear here during this session.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-800/80">
+                      {history.map((entry) => {
+                        const tone =
+                          entry.result.decision === 'eligible'
+                            ? 'text-emerald-300'
+                            : entry.result.decision === 'ineligible'
+                              ? 'text-rose-300'
+                              : 'text-amber-300';
+                        return (
+                          <li key={entry.id}>
+                            <button
+                              type="button"
+                              onClick={() => onReloadHistory(entry)}
+                              className="-mx-2 flex w-[calc(100%+1rem)] items-center justify-between gap-3 rounded-xl px-2 py-2.5 text-left transition-colors hover:bg-slate-800/50 focus-visible:outline-2 focus-visible:outline-emerald-400"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-semibold text-slate-100">
+                                  {entry.question || entry.caseId}
+                                </p>
+                                <p className="mt-0.5 text-xs text-slate-400 tabular-nums">
+                                  {entry.timestamp} · [{entry.result.evidence.join(', ')}]
+                                </p>
+                              </div>
+                              <span
+                                className={`whitespace-nowrap shrink-0 font-mono text-xs font-semibold ${tone}`}
+                              >
+                                {entry.result.decision}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* RIGHT COLUMN (~7/12): Sticky Verdict Card + Tabbed Inspector */}
+          <div className="space-y-5 lg:sticky lg:top-20 lg:col-span-7">
+            {allResults && (
+              <section
+                aria-label="All built-in examples results"
+                className="rounded-2xl border border-slate-800 bg-[#0C121E] p-4 shadow-xl shadow-black/25 sm:p-5"
+              >
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white">Built-in suite results</h2>
+                    <p className="text-xs text-slate-400 tabular-nums">
+                      {allResults.filter((r) => r.passed).length} / {allResults.length} passed
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onDismissAllResults}
+                    className="rounded-lg px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-emerald-400"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto rounded-xl border border-slate-800">
+                  <table className="w-full border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="bg-[#070B12] text-slate-400">
+                        <th className="px-3 py-2.5 font-semibold">Example</th>
+                        <th className="px-3 py-2.5 font-semibold">Expected</th>
+                        <th className="px-3 py-2.5 font-semibold">Actual</th>
+                        <th className="px-3 py-2.5 text-right font-semibold">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {allResults.map((row) => (
+                        <tr
+                          key={row.key}
+                          onClick={() => onSelectExample(row.key)}
+                          className="cursor-pointer transition-colors hover:bg-slate-800/40"
+                        >
+                          <td className="px-3 py-2.5 font-medium text-slate-100">{row.name}</td>
+                          <td className="px-3 py-2.5 font-mono text-slate-300">
+                            {row.expectedDecision} [{row.expectedEvidence.join(',')}]
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-slate-300">
+                            {row.actualDecision} [{row.actualEvidence.join(',')}]
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            <span
+                              className={`font-mono font-semibold ${
+                                row.passed ? 'text-emerald-300' : 'text-rose-300'
+                              }`}
+                            >
+                              {row.passed ? 'PASS' : 'FAIL'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
+
+            <section
+              aria-label="Evaluation results panel"
+              className="rounded-2xl border border-slate-800 bg-[#0C121E] p-4 shadow-xl shadow-black/25 sm:p-6"
+            >
+              {/* Friendly Error State */}
+              {evalError && !isEvaluating && (
+                <div
+                  role="alert"
+                  className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/[0.08] p-4"
+                >
+                  <div className="flex items-start gap-3">
+                    <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" aria-hidden="true" />
+                    <div>
+                      <p className="text-sm font-semibold text-rose-200">
+                        Could not evaluate this packet
+                      </p>
+                      <p className="mt-0.5 text-xs text-rose-200/80">{evalError}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRunAgent}
+                    className="inline-flex min-h-[34px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-rose-400/40 bg-rose-500/15 px-3 py-1 text-xs font-semibold text-rose-100 transition-colors hover:bg-rose-500/25 focus-visible:outline-2 focus-visible:outline-rose-400"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Retry
+                  </button>
+                </div>
+              )}
+
+              {/* Loading Skeleton */}
+              {isEvaluating && !result ? (
+                <div aria-busy="true" aria-label="Running agent" className="space-y-4">
+                  <div className="h-36 animate-pulse rounded-2xl border border-slate-800 bg-slate-800/45" />
+                  <div className="flex gap-2">
+                    <div className="h-9 w-24 animate-pulse rounded-xl bg-slate-800/60" />
+                    <div className="h-9 w-24 animate-pulse rounded-xl bg-slate-800/40" />
+                    <div className="h-9 w-24 animate-pulse rounded-xl bg-slate-800/40" />
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="h-24 animate-pulse rounded-2xl bg-slate-800/35" />
+                    <div className="h-24 animate-pulse rounded-2xl bg-slate-800/35" />
+                  </div>
+                </div>
+              ) : !result && !isEvaluating ? (
+                /* Empty State before first run */
+                <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-800 bg-[#070B12]/60 px-6 py-16 text-center">
+                  <div className="relative mb-5 flex h-16 w-16 items-center justify-center rounded-2xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-400">
+                    <FileText className="h-7 w-7" aria-hidden="true" />
+                  </div>
+                  <h2 className="text-base font-semibold text-white">
+                    Load an example and press Run agent
+                  </h2>
+                  <p className="mt-1.5 max-w-sm text-sm text-slate-400">
+                    Choose a built-in case or edit the records on the left to inspect the verdict,
+                    minimal proof, and full audit trail.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={onRunAgent}
+                    className="mt-6 inline-flex min-h-[42px] items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 text-sm font-semibold text-slate-950 transition-colors hover:bg-emerald-400 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+                  >
+                    <Play className="h-4 w-4" aria-hidden="true" />
+                    Run agent
+                  </button>
+                </div>
+              ) : result && decisionMeta ? (
+                <div
+                  key={resultVersion}
+                  className={`animate-decision-settle space-y-5 transition-opacity ${
+                    isEvaluating ? 'opacity-65' : 'opacity-100'
+                  }`}
+                >
+                  {/* BIG Verdict Card */}
+                  <div className={`rounded-2xl border p-5 sm:p-6 ${decisionMeta.container}`}>
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="flex items-center gap-4">
+                        <DecisionIcon
+                          className={`h-11 w-11 shrink-0 ${decisionMeta.badge}`}
+                          aria-hidden="true"
+                        />
+                        <div>
+                          <p className="text-xs font-medium text-slate-300">Verdict</p>
+                          <h2
+                            className={`text-3xl font-extrabold tracking-tight sm:text-4xl ${decisionMeta.badge}`}
+                          >
+                            {decisionMeta.label}
+                          </h2>
+                        </div>
+                      </div>
+                      <span className="font-mono text-xs text-slate-300 tabular-nums">
+                        {result.evidence.length} / 5 cited
+                      </span>
+                    </div>
+
+                    {result.evidence.length > 0 && (
+                      <div className="mt-5 flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-medium text-slate-300">Cited:</span>
+                        {result.evidence.map((id) => (
+                          <span
+                            key={id}
+                            className={`inline-flex items-center rounded-lg border px-2.5 py-1 font-mono text-xs font-semibold tabular-nums ${decisionMeta.chip}`}
+                          >
+                            {id}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="mt-4 text-sm leading-relaxed text-slate-100">
+                      {buildExplanationSentence(result)}
+                    </p>
+
+                    {/* Expected vs Actual strip when example has expected value */}
+                    {activeExampleObj && (
+                      <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#070B12]/70 px-3.5 py-2.5 text-xs tabular-nums">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                          <span className="text-slate-400">
+                            Expected:{' '}
+                            <span className="font-mono font-semibold text-slate-100">
+                              {activeExampleObj.expected.decision} [
+                              {activeExampleObj.expected.evidence.join(', ')}]
+                            </span>
+                          </span>
+                          <span className="text-slate-400">
+                            Actual:{' '}
+                            <span className="font-mono font-semibold text-slate-100">
+                              {result.decision} [{result.evidence.join(', ')}]
+                            </span>
+                          </span>
+                        </div>
+                        <span
+                          className={`font-mono font-semibold ${
+                            expectedMatches ? 'text-emerald-300' : 'text-amber-300'
+                          }`}
+                        >
+                          {expectedMatches ? 'MATCH' : 'DIFF'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* What-if diff banner */}
+                  {showWhatIfDiff && previousRun && (
+                    <div
+                      role="region"
+                      aria-label="What-if comparison"
+                      className="rounded-2xl border border-emerald-500/35 bg-emerald-500/[0.06] p-4"
+                    >
+                      <p className="text-xs font-semibold text-emerald-300">
+                        What-if diff
+                        {changedDocIds.length > 0 ? ` · Edited ${changedDocIds.join(', ')}` : ''}
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-xs text-slate-100">
+                        <span className="rounded-lg border border-slate-700 bg-[#070B12] px-2.5 py-1">
+                          {previousRun.decision} [{previousRun.evidence.join(', ')}]
+                        </span>
+                        <ArrowRight className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                        <span className="rounded-lg border border-emerald-500/45 bg-[#070B12] px-2.5 py-1 font-semibold text-emerald-200">
+                          {result.decision} [{result.evidence.join(', ')}]
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inspector Tabs: Evidence | Audit trail | Raw JSON */}
+                  <div
+                    role="tablist"
+                    aria-label="Result details"
+                    className="inline-flex w-full items-center gap-1 overflow-x-auto rounded-xl border border-slate-800 bg-[#070B12] p-1 sm:w-auto"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={resultTab === 'evidence'}
+                      onClick={() => setResultTab('evidence')}
+                      className={`whitespace-nowrap shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                        resultTab === 'evidence'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Evidence ({result.evidence.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={resultTab === 'audit'}
+                      onClick={() => setResultTab('audit')}
+                      className={`whitespace-nowrap shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                        resultTab === 'audit'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Audit trail ({evaluatedDocs.length})
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={resultTab === 'json'}
+                      onClick={() => setResultTab('json')}
+                      className={`whitespace-nowrap shrink-0 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-emerald-400 ${
+                        resultTab === 'json'
+                          ? 'bg-emerald-500/15 text-emerald-300'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      Raw JSON
+                    </button>
+                  </div>
+
+                  {/* Active Tab Panel */}
+                  <div role="tabpanel">
+                    {resultTab === 'evidence' && (
+                      <section aria-label="Cited evidence records">
+                        {result.evidence.length === 0 ? (
+                          <p className="rounded-2xl border border-dashed border-slate-800 px-4 py-8 text-center text-sm text-slate-400">
+                            No valid records were cited.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                            {result.evidence.map((id) => (
+                              <article
+                                key={id}
+                                className="rounded-2xl border border-emerald-500/35 bg-[#0F1623] p-4 shadow-sm shadow-black/20"
+                              >
+                                <span className="inline-flex items-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-300 tabular-nums">
+                                  {id}
+                                </span>
+                                <p className="mt-2.5 break-words text-sm leading-relaxed text-slate-200">
+                                  {docTextById.get(id) ?? 'Record text unavailable.'}
+                                </p>
+                              </article>
+                            ))}
+                          </div>
+                        )}
+                      </section>
+                    )}
+
+                    {resultTab === 'audit' && (
+                      <AuditTrail
+                        documents={evaluatedDocs}
+                        result={result}
+                        onWhatIfEdit={onWhatIfEdit}
+                      />
+                    )}
+
+                    {resultTab === 'json' && <JsonBlocks result={result} />}
+                  </div>
+                </div>
+              ) : null}
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+
+===== FILE: src/ui/examples.ts =====
+export type Decision = 'eligible' | 'ineligible' | 'insufficient_info';
+
+export interface DocInput {
+  id: string;
+  text: string;
+}
+
+export interface LiveRecord {
+  id: string;
+  kind: 'policy' | 'student_fact' | 'correction' | 'noise';
+  status_label: 'final' | 'draft' | 'withdrawn' | 'expired' | 'unknown';
+  authority: 'official' | 'unofficial';
+  subject: string | null;
+  field: string;
+  value: number | string | string[] | null;
+  replaces: string | null;
+  date: string | null;
+  operator?: string | null;
+  scale?: string | null;
+  negated?: boolean;
+  applies_to?: string | string[] | null;
+  source_quote?: string | null;
+}
+
+export interface IgnoredEntry {
+  id: string;
+  reason: string;
+}
+
+export interface ConflictEntry {
+  subject: string;
+  field: string;
+  ids: string[];
+}
+
+export interface ExplainResponse {
+  decision: Decision;
+  evidence: string[];
+  live: LiveRecord[];
+  ignored: IgnoredEntry[];
+  conflicts: ConflictEntry[];
+}
+
+export interface CaseExample {
+  key: string;
+  name: string;
+  summary: string;
+  case_id: string;
+  question: string;
+  documents: DocInput[];
+  expected: {
+    decision: Decision;
+    evidence: string[];
+  };
+}
+
+export const BUILT_IN_EXAMPLES: CaseExample[] = [
+  {
+    key: 'demo',
+    name: '1. Demo — Nexa / Asha',
+    summary: 'Draft 7.5 vs final 7.0',
+    case_id: 'demo-nexa-asha',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Draft policy: Nexa requires CGPA >= 7.5.' },
+      { id: 'D3', text: 'Asha has a CGPA of 7.2.' },
+      { id: 'D5', text: 'Asha has no active backlogs.' },
+    ],
+    expected: { decision: 'eligible', evidence: ['D1', 'D3', 'D5'] },
+  },
+  {
+    key: 'correction-flip',
+    name: '2. Correction flips answer',
+    summary: 'Eligible → Ineligible via official correction',
+    case_id: 'correction-flips',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Asha has a CGPA of 7.5.' },
+      { id: 'D3', text: 'Asha has no active backlogs.' },
+      { id: 'D4', text: 'Official correction: corrects D2. Asha CGPA is 6.8.' },
+    ],
+    expected: { decision: 'ineligible', evidence: ['D1', 'D4'] },
+  },
+  {
+    key: 'correction-chain',
+    name: '3. Correction chain',
+    summary: 'D4 corrects D2, D5 corrects D4',
+    case_id: 'correction-chain',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Asha has a CGPA of 7.5.' },
+      { id: 'D3', text: 'Asha has no active backlogs.' },
+      { id: 'D4', text: 'Official correction: corrects D2. Asha CGPA is 6.6.' },
+      { id: 'D5', text: 'Official correction: corrects D4. Asha CGPA is 7.4.' },
+    ],
+    expected: { decision: 'eligible', evidence: ['D1', 'D3', 'D5'] },
+  },
+  {
+    key: 'rumor-whatsapp',
+    name: '4. Rumor / WhatsApp ignored',
+    summary: 'Unofficial friend message excluded',
+    case_id: 'rumor-whatsapp',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Asha has a CGPA of 7.2.' },
+      { id: 'D3', text: 'Asha has no active backlogs.' },
+      { id: 'D4', text: 'WhatsApp rumor: a friend heard Asha has 2 active backlogs.' },
+    ],
+    expected: { decision: 'eligible', evidence: ['D1', 'D2', 'D3'] },
+  },
+  {
+    key: 'similar-name',
+    name: '5. Similar student name',
+    summary: 'Zoya Khan vs Zoya Ali',
+    case_id: 'zoya-khan-vs-ali',
+    question: 'Is Zoya Khan eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Zoya Khan has a CGPA of 7.6.' },
+      { id: 'D3', text: 'Zoya Khan has no active backlogs.' },
+      { id: 'D4', text: 'Official correction: D2 is replaced. Zoya Ali has a CGPA of 5.9.' },
+    ],
+    expected: { decision: 'eligible', evidence: ['D1', 'D2', 'D3'] },
+  },
+  {
+    key: 'disqualifier-missing',
+    name: '6. Disqualifier + missing info',
+    summary: 'Ineligible despite missing CGPA',
+    case_id: 'disqualifier-missing',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Asha has 2 active backlogs.' },
+    ],
+    expected: { decision: 'ineligible', evidence: ['D1', 'D2'] },
+  },
+  {
+    key: 'equal-conflict',
+    name: '7. Equal-authority conflict',
+    summary: 'Two conflicting official CGPA records',
+    case_id: 'equal-conflict',
+    question: 'Is Asha eligible for Nexa?',
+    documents: [
+      { id: 'D1', text: 'Nexa requires CGPA >= 7.0 and zero active backlogs.' },
+      { id: 'D2', text: 'Asha has a CGPA of 7.4.' },
+      { id: 'D3', text: 'Asha has a CGPA of 6.6.' },
+      { id: 'D4', text: 'Asha has no active backlogs.' },
+    ],
+    expected: { decision: 'insufficient_info', evidence: ['D1', 'D2', 'D3'] },
+  },
+  {
+    key: 'branch-restriction',
+    name: '8. Branch restriction',
+    summary: 'Mechanical vs CSE/IT only',
+    case_id: 'branch-restriction',
+    question: 'Is Ravi eligible for Orbit?',
+    documents: [
+      { id: 'D1', text: 'Orbit policy: only CSE and IT branches. CGPA >= 7.0.' },
+      { id: 'D2', text: 'Ravi has a CGPA of 8.1.' },
+      { id: 'D3', text: 'Ravi is in ME.' },
+    ],
+    expected: { decision: 'ineligible', evidence: ['D1', 'D3'] },
+  },
+  {
+    key: 'hard-orion-kavya',
+    name: '9. Hard case: 30 records, drafts, rumours, correction',
+    summary: '30 records with draft policy, rumours, noise, and D20 superseding D3',
+    case_id: 'hard-orion-kavya',
+    question: 'Is Kavya eligible for the Orion Systems placement drive?',
+    documents: [
+      { id: 'D1', text: 'Final Policy - Orion Systems: CGPA >= 7.5 and zero active backlogs.' },
+      { id: 'D2', text: 'MEMO (DRAFT): Orion proposed cutoff 8.0 CGPA, zero backlogs.' },
+      { id: 'D3', text: 'Registrar | Kavya | CGPA | 7.2' },
+      { id: 'D4', text: 'Generator maintenance scheduled in Block A from 1 PM to 3 PM.' },
+      { id: 'D5', text: 'Canteen Menu Update: South Indian counter opens at 7:30 AM.' },
+      { id: 'D6', text: 'Academic Record - Kavita: CGPA 6.1, 2 active backlogs.' },
+      { id: 'D7', text: 'Slack message: someone heard Orion raised the cutoff to 8.5.' },
+      { id: 'D8', text: 'Library reminder: Quiet hours begin at 8 PM during exam weeks.' },
+      { id: 'D9', text: 'Exam Cell: Kavya has no active backlogs.' },
+      { id: 'D10', text: 'Football team practice moved to Field 2.' },
+      { id: 'D11', text: 'Hostel Office: Visitor register must be signed at reception.' },
+      { id: 'D12', text: 'Academic Record - Rohan: CGPA 9.1, 0 active backlogs.' },
+      { id: 'D13', text: 'WhatsApp forward: a friend says Kavya has 3 backlogs.' },
+      { id: 'D14', text: 'IT Notice: VPN client upgrade required by month end.' },
+      { id: 'D15', text: 'Debate society finals scheduled in Auditorium C.' },
+      { id: 'D16', text: 'Shuttle B route diverted past the stadium on Friday.' },
+      { id: 'D17', text: 'Final Policy - Nimbus Labs: CGPA >= 8.5 and zero active backlogs.' },
+      { id: 'D18', text: 'Art club calligraphy session postponed to next Wednesday.' },
+      { id: 'D19', text: 'Security Desk: Report lost lab coats to Gate 1 office.' },
+      { id: 'D20', text: "Official correction: In supersession of D3, Kavya's CGPA is 7.6." },
+      { id: 'D21', text: 'Chemistry store closed for inventory count on Tuesday.' },
+      { id: 'D22', text: 'Cultural committee invites folk dance entries by Friday.' },
+      { id: 'D23', text: 'Water cooler servicing finished in Hostel D wing.' },
+      { id: 'D24', text: 'Book fair coupons available at the student council booth.' },
+      { id: 'D25', text: 'Fire extinguisher inspection planned across academic blocks.' },
+      { id: 'D26', text: 'Photography walk begins at sunrise near the lake gate.' },
+      { id: 'D27', text: 'Printing kiosk toner replacement complete in Library annex.' },
+      { id: 'D28', text: 'Health center will close early on Saturday at 1 PM.' },
+      { id: 'D29', text: 'Parking permits must be visibly taped to the windshield.' },
+      { id: 'D30', text: 'Lost and found: black umbrella recovered near Lecture Hall 4.' },
+    ],
+    expected: { decision: 'eligible', evidence: ['D1', 'D9', 'D20'] },
+  },
+];
+
+type CanonicalCriterion =
+  | 'cgpa'
+  | 'active_backlogs'
+  | 'history_backlogs'
+  | 'percentage'
+  | 'tenth_percentage'
+  | 'twelfth_percentage'
+  | 'attendance'
+  | 'branch'
+  | 'graduation_year'
+  | 'internship'
+  | 'certification';
+
+const POLICY_FIELD_NAMES = new Set<string>([
+  'min_cgpa',
+  'max_backlogs',
+  'max_history_backlogs',
+  'min_percentage',
+  'min_tenth_percentage',
+  'min_twelfth_percentage',
+  'min_attendance',
+  'allowed_branches',
+  'internship_required',
+  'certification_required',
+  'registration_deadline',
+]);
+
+function isPolicyRecord(r: LiveRecord): boolean {
+  return r.kind === 'policy' || POLICY_FIELD_NAMES.has(r.field);
+}
+
+function isStudentFactRecord(r: LiveRecord): boolean {
+  return r.kind === 'student_fact' || (r.kind === 'correction' && !POLICY_FIELD_NAMES.has(r.field));
+}
+
+function toCanonicalCriterion(field: string): CanonicalCriterion | null {
+  switch (field) {
+    case 'min_cgpa':
+    case 'cgpa':
+      return 'cgpa';
+    case 'max_backlogs':
+    case 'active_backlogs':
+      return 'active_backlogs';
+    case 'max_history_backlogs':
+    case 'history_backlogs':
+      return 'history_backlogs';
+    case 'min_percentage':
+    case 'percentage':
+      return 'percentage';
+    case 'min_tenth_percentage':
+    case 'tenth_percentage':
+      return 'tenth_percentage';
+    case 'min_twelfth_percentage':
+    case 'twelfth_percentage':
+      return 'twelfth_percentage';
+    case 'min_attendance':
+    case 'attendance':
+      return 'attendance';
+    case 'allowed_branches':
+    case 'branch':
+      return 'branch';
+    case 'graduation_year':
+      return 'graduation_year';
+    case 'internship_required':
+    case 'internship':
+      return 'internship';
+    case 'certification_required':
+    case 'certification':
+      return 'certification';
+    default:
+      return null;
+  }
+}
+
+function formatField(field: string): string {
+  switch (field) {
+    case 'min_cgpa':
+      return 'minimum CGPA';
+    case 'max_backlogs':
+      return 'maximum active backlogs';
+    case 'max_history_backlogs':
+      return 'maximum history backlogs';
+    case 'min_percentage':
+      return 'minimum percentage';
+    case 'min_tenth_percentage':
+      return 'minimum 10th percentage';
+    case 'min_twelfth_percentage':
+      return 'minimum 12th percentage';
+    case 'min_attendance':
+      return 'minimum attendance';
+    case 'allowed_branches':
+      return 'allowed branches';
+    case 'active_backlogs':
+      return 'active backlogs';
+    case 'history_backlogs':
+      return 'history backlogs';
+    case 'tenth_percentage':
+      return '10th percentage';
+    case 'twelfth_percentage':
+      return '12th percentage';
+    case 'cgpa':
+      return 'CGPA';
+    case 'percentage':
+      return 'percentage';
+    case 'attendance':
+      return 'attendance';
+    case 'branch':
+      return 'branch';
+    case 'graduation_year':
+      return 'graduation year';
+    default:
+      return field.replace(/_/g, ' ');
+  }
+}
+
+function missingLabelForCriterion(criterion: CanonicalCriterion): string {
+  switch (criterion) {
+    case 'cgpa':
+      return 'CGPA';
+    case 'active_backlogs':
+      return 'active backlogs';
+    case 'history_backlogs':
+      return 'history backlogs';
+    case 'percentage':
+      return 'percentage';
+    case 'tenth_percentage':
+      return '10th percentage';
+    case 'twelfth_percentage':
+      return '12th percentage';
+    case 'attendance':
+      return 'attendance';
+    case 'branch':
+      return 'branch';
+    case 'graduation_year':
+      return 'graduation year';
+    case 'internship':
+      return 'internship';
+    case 'certification':
+      return 'certification';
+  }
+}
+
+function formatVal(value: LiveRecord['value']): string {
+  if (value === null || value === undefined) return 'unspecified';
+  if (Array.isArray(value)) return value.join(' or ');
+  return String(value);
+}
+
+function normalizeBranchCode(raw: string): string {
+  const token = raw.trim().toUpperCase().replace(/\./g, '');
+  if (token === 'COMPUTER SCIENCE' || token === 'COMPUTER SCIENCE AND ENGINEERING' || token === 'CS') {
+    return 'CSE';
+  }
+  if (token === 'INFORMATION TECHNOLOGY' || token === 'INFO TECH') {
+    return 'IT';
+  }
+  if (token === 'ELECTRONICS' || token === 'ELECTRONICS AND COMMUNICATION') {
+    return 'ECE';
+  }
+  if (token === 'ELECTRICAL' || token === 'ELECTRICAL AND ELECTRONICS' || token === 'EE') {
+    return 'EEE';
+  }
+  if (token === 'MECHANICAL' || token === 'MECH') {
+    return 'ME';
+  }
+  if (token === 'CIVIL') {
+    return 'CE';
+  }
+  if (token === 'CHEMICAL') {
+    return 'CH';
+  }
+  return token;
+}
+
+function parseBranchList(value: LiveRecord['value']): string[] {
+  if (Array.isArray(value)) {
+    return value.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(/\s*(?:,|\/|\bor\b|\band\b|\|)\s*/i)
+      .map((v) => v.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function formatList(items: string[], conjunction: 'or' | 'and' = 'or'): string {
+  if (items.length === 0) return 'unspecified';
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} ${conjunction} ${items[1]}`;
+  return `${items.slice(0, -1).join(', ')}, ${conjunction} ${items[items.length - 1]}`;
+}
+
+function normalizeScale(scale?: string | null): '4' | '10' | 'pct' | null {
+  if (!scale) return null;
+  const s = scale.trim().toLowerCase();
+  if (s === '4' || s === '4.0' || s.startsWith('4-')) return '4';
+  if (s === '10' || s === '10.0' || s.startsWith('10-')) return '10';
+  if (s === 'pct' || s === 'percent' || s === 'percentage' || s === '%') return 'pct';
+  return null;
+}
+
+function defaultOperatorForCriterion(criterion: CanonicalCriterion): string {
+  switch (criterion) {
+    case 'active_backlogs':
+    case 'history_backlogs':
+      return '<=';
+    case 'branch':
+      return 'in';
+    case 'graduation_year':
+      return '==';
+    default:
+      return '>=';
+  }
+}
+
+function operatorSymbol(op: string): string {
+  switch (op) {
+    case '>=':
+      return '≥';
+    case '<=':
+      return '≤';
+    case '==':
+      return '=';
+    default:
+      return op;
+  }
+}
+
+function compareNumeric(actual: number, op: string, target: number): boolean {
+  switch (op) {
+    case '>=':
+      return actual >= target;
+    case '>':
+      return actual > target;
+    case '<=':
+      return actual <= target;
+    case '<':
+      return actual < target;
+    case '==':
+      return actual === target;
+    default:
+      return actual >= target;
+  }
+}
+
+function toFiniteNumber(value: LiveRecord['value']): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const cleaned = value.trim().replace(/%$/, '');
+    if (/^-?\d+(?:\.\d+)?$/.test(cleaned)) {
+      const n = Number(cleaned);
+      return Number.isFinite(n) ? n : null;
+    }
+  }
+  return null;
+}
+
+function formatNumericWithScale(
+  value: number,
+  criterion: CanonicalCriterion,
+  scale?: string | null,
+): string {
+  const norm = normalizeScale(scale);
+  if (
+    criterion === 'percentage' ||
+    criterion === 'tenth_percentage' ||
+    criterion === 'twelfth_percentage' ||
+    criterion === 'attendance' ||
+    norm === 'pct'
+  ) {
+    return `${value}%`;
+  }
+  if (norm === '4') return `${value}/4`;
+  return String(value);
+}
+
+type EvalStatus = 'met' | 'not_met' | 'unknown';
+
+interface EvaluatedPair {
+  policyCriterion: CanonicalCriterion;
+  factCriterion: CanonicalCriterion;
+  policy: LiveRecord;
+  fact: LiveRecord;
+  status: EvalStatus;
+  operator: string;
+  convertedNote: string | null;
+  exactMatch: boolean;
+}
+
+function evaluatePair(
+  policy: LiveRecord,
+  fact: LiveRecord,
+): EvaluatedPair | null {
+  const policyCriterion = toCanonicalCriterion(policy.field);
+  const factCriterion = toCanonicalCriterion(fact.field);
+  if (!policyCriterion || !factCriterion) return null;
+
+  const isCrossCgpaPct =
+    (policyCriterion === 'cgpa' && factCriterion === 'percentage') ||
+    (policyCriterion === 'percentage' && factCriterion === 'cgpa');
+  const exactMatch = policyCriterion === factCriterion;
+  if (!exactMatch && !isCrossCgpaPct) return null;
+
+  const op = (policy.operator ?? defaultOperatorForCriterion(policyCriterion)).trim();
+
+  if (policyCriterion === 'branch' && factCriterion === 'branch') {
+    const list = parseBranchList(policy.value);
+    const studentRaw = typeof fact.value === 'string' ? fact.value.trim() : formatVal(fact.value);
+    if (list.length === 0 || !studentRaw || studentRaw === 'unspecified') {
+      return {
+        policyCriterion,
+        factCriterion,
+        policy,
+        fact,
+        status: 'unknown',
+        operator: op,
+        convertedNote: null,
+        exactMatch: true,
+      };
+    }
+    const normStudent = normalizeBranchCode(studentRaw);
+    const normList = list.map(normalizeBranchCode);
+    const inList = normList.includes(normStudent);
+    const isExcluded = op === 'not_in' || policy.negated === true;
+    const met = isExcluded ? !inList : inList;
+    return {
+      policyCriterion,
+      factCriterion,
+      policy,
+      fact,
+      status: met ? 'met' : 'not_met',
+      operator: isExcluded ? 'not_in' : 'in',
+      convertedNote: null,
+      exactMatch: true,
+    };
+  }
+
+  const rawPolicyNum = toFiniteNumber(policy.value);
+  const rawFactNum = toFiniteNumber(fact.value);
+  if (rawPolicyNum === null || rawFactNum === null) {
+    return {
+      policyCriterion,
+      factCriterion,
+      policy,
+      fact,
+      status: 'unknown',
+      operator: op,
+      convertedNote: null,
+      exactMatch,
+    };
+  }
+
+  const pScale = normalizeScale(policy.scale);
+  const fScale = normalizeScale(fact.scale);
+  let comparableFact = rawFactNum;
+  let convertedNote: string | null = null;
+
+  if (policyCriterion === 'cgpa' && factCriterion === 'cgpa') {
+    if (pScale === '10' && fScale === '4') {
+      comparableFact = (rawFactNum / 4) * 10;
+      convertedNote = `${comparableFact.toFixed(2)}/10`;
+    } else if (pScale === '4' && fScale === '10') {
+      comparableFact = (rawFactNum / 10) * 4;
+      convertedNote = `${comparableFact.toFixed(2)}/4`;
+    } else if (pScale !== fScale && (pScale === '4' || fScale === '4')) {
+      return {
+        policyCriterion,
+        factCriterion,
+        policy,
+        fact,
+        status: 'unknown',
+        operator: op,
+        convertedNote: null,
+        exactMatch,
+      };
+    }
+  } else if (policyCriterion === 'percentage' && factCriterion === 'cgpa') {
+    if (fScale === '10') {
+      comparableFact = rawFactNum * 10;
+      convertedNote = `${comparableFact.toFixed(1)}%`;
+    } else if (fScale === '4') {
+      comparableFact = (rawFactNum / 4) * 100;
+      convertedNote = `${comparableFact.toFixed(1)}%`;
+    } else {
+      return {
+        policyCriterion,
+        factCriterion,
+        policy,
+        fact,
+        status: 'unknown',
+        operator: op,
+        convertedNote: null,
+        exactMatch,
+      };
+    }
+  } else if (policyCriterion === 'cgpa' && factCriterion === 'percentage') {
+    if (pScale === '10') {
+      comparableFact = rawFactNum / 10;
+      convertedNote = `${comparableFact.toFixed(2)}/10`;
+    } else if (pScale === '4') {
+      comparableFact = (rawFactNum / 100) * 4;
+      convertedNote = `${comparableFact.toFixed(2)}/4`;
+    } else {
+      return {
+        policyCriterion,
+        factCriterion,
+        policy,
+        fact,
+        status: 'unknown',
+        operator: op,
+        convertedNote: null,
+        exactMatch,
+      };
+    }
+  }
+
+  // Handle negated backlog rule like "backlogs are not allowed" with value 0/1
+  const effectiveOp =
+    policyCriterion === 'active_backlogs' || policyCriterion === 'history_backlogs'
+      ? op === '==' && rawPolicyNum === 0
+        ? '<='
+        : op
+      : op;
+
+  const met = compareNumeric(comparableFact, effectiveOp, rawPolicyNum);
+  return {
+    policyCriterion,
+    factCriterion,
+    policy,
+    fact,
+    status: met ? 'met' : 'not_met',
+    operator: effectiveOp,
+    convertedNote,
+    exactMatch,
+  };
+}
+
+function collectEvaluatedPairs(records: LiveRecord[]): EvaluatedPair[] {
+  const policies = records.filter(isPolicyRecord);
+  const facts = records.filter(isStudentFactRecord);
+  const pairs: EvaluatedPair[] = [];
+  const seen = new Set<string>();
+
+  for (const policy of policies) {
+    for (const fact of facts) {
+      if (policy === fact) continue;
+      const evaluated = evaluatePair(policy, fact);
+      if (!evaluated) continue;
+      const key = `${policy.id}:${policy.field}:${fact.id}:${fact.field}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairs.push(evaluated);
+    }
+  }
+
+  return pairs;
+}
+
+function formatPossessive(name: string | null): string {
+  const subject = name?.trim() || 'the student';
+  return `${subject}'s`;
+}
+
+function formatIneligiblePair(pair: EvaluatedPair): string {
+  const { policyCriterion, factCriterion, policy, fact, operator, convertedNote } = pair;
+  const replaceNote = fact.replaces ? `${fact.id} corrects ${fact.replaces}, so ` : '';
+  const subject = fact.subject?.trim() || 'the student';
+  const subjectPoss = formatPossessive(fact.subject);
+
+  if (policyCriterion === 'branch') {
+    const rawList = parseBranchList(policy.value);
+    const listText = formatList(rawList, 'or');
+    const studentBranch = typeof fact.value === 'string' ? fact.value.trim() : formatVal(fact.value);
+    if (operator === 'not_in') {
+      return `Ineligible: ${replaceNote}${subjectPoss} branch is ${studentBranch} (${fact.id}), which is excluded by the branch rule (${listText}) in ${policy.id}.`;
+    }
+    return `Ineligible: ${replaceNote}${subjectPoss} branch is ${studentBranch} (${fact.id}), which is not in the allowed branches (${listText}) in ${policy.id}.`;
+  }
+
+  if (policyCriterion === 'active_backlogs') {
+    const count = toFiniteNumber(fact.value);
+    const noun = count === 1 ? 'active backlog' : 'active backlogs';
+    return `Ineligible: ${replaceNote}${subject} has ${formatVal(fact.value)} ${noun} (${fact.id}), violating the limit of ${formatVal(policy.value)} in ${policy.id}.`;
+  }
+
+  if (policyCriterion === 'history_backlogs') {
+    const count = toFiniteNumber(fact.value);
+    const noun = count === 1 ? 'past backlog' : 'past backlogs';
+    return `Ineligible: ${replaceNote}${subject} has ${formatVal(fact.value)} ${noun} (${fact.id}), violating the history backlog limit of ${formatVal(policy.value)} in ${policy.id}.`;
+  }
+
+  if (policyCriterion === 'graduation_year') {
+    return `Ineligible: ${replaceNote}${subjectPoss} graduation year is ${formatVal(fact.value)} (${fact.id}), which does not match the required ${formatVal(policy.value)} in ${policy.id}.`;
+  }
+
+  const rawFactNum = toFiniteNumber(fact.value);
+  const rawPolicyNum = toFiniteNumber(policy.value);
+  const factDisplay =
+    rawFactNum !== null ? formatNumericWithScale(rawFactNum, factCriterion, fact.scale) : formatVal(fact.value);
+  const policyDisplay =
+    rawPolicyNum !== null
+      ? formatNumericWithScale(rawPolicyNum, policyCriterion, policy.scale)
+      : formatVal(policy.value);
+  const factWithConv = convertedNote ? `${factDisplay} (${convertedNote} in ${fact.id})` : `${factDisplay} (${fact.id})`;
+  const label = missingLabelForCriterion(factCriterion);
+
+  let comparisonPhrase = `below the required ${policyDisplay}`;
+  if (operator === '>') {
+    comparisonPhrase = `not above the required ${policyDisplay}`;
+  } else if (operator === '<=') {
+    comparisonPhrase = `above the allowed maximum of ${policyDisplay}`;
+  } else if (operator === '<') {
+    comparisonPhrase = `not below the required limit of ${policyDisplay}`;
+  } else if (operator === '==') {
+    comparisonPhrase = `not equal to the required ${policyDisplay}`;
+  }
+
+  return `Ineligible: ${replaceNote}${subjectPoss} ${label} is ${factWithConv}, ${comparisonPhrase} in ${policy.id}.`;
+}
+
+function formatEligiblePair(pair: EvaluatedPair): string {
+  const { policyCriterion, factCriterion, fact, policy, operator, convertedNote } = pair;
+  const repl = fact.replaces ? ` (superseding ${fact.replaces})` : '';
+
+  if (policyCriterion === 'branch') {
+    const branch = typeof fact.value === 'string' ? fact.value.trim() : formatVal(fact.value);
+    return operator === 'not_in'
+      ? `branch ${branch} in ${fact.id}${repl} is not excluded`
+      : `branch ${branch} in ${fact.id}${repl} is allowed`;
+  }
+
+  if (policyCriterion === 'active_backlogs') {
+    return `${formatVal(fact.value)} active backlogs in ${fact.id}${repl} meets ${operatorSymbol(operator)} ${formatVal(policy.value)}`;
+  }
+
+  if (policyCriterion === 'history_backlogs') {
+    return `${formatVal(fact.value)} history backlogs in ${fact.id}${repl} meets ${operatorSymbol(operator)} ${formatVal(policy.value)}`;
+  }
+
+  const rawFactNum = toFiniteNumber(fact.value);
+  const rawPolicyNum = toFiniteNumber(policy.value);
+  const factDisplay =
+    rawFactNum !== null ? formatNumericWithScale(rawFactNum, factCriterion, fact.scale) : formatVal(fact.value);
+  const policyDisplay =
+    rawPolicyNum !== null
+      ? formatNumericWithScale(rawPolicyNum, policyCriterion, policy.scale)
+      : formatVal(policy.value);
+  const factLabel = convertedNote ? `${factDisplay} (${convertedNote})` : factDisplay;
+  return `${missingLabelForCriterion(factCriterion)} ${factLabel} in ${fact.id}${repl} meets ${operatorSymbol(operator)} ${policyDisplay}`;
+}
+
+/**
+ * Builds a concise, human-readable "Why this decision" explanation strictly
+ * on the client from the /api/context-war/explain payload (no LLM calls).
+ */
+export function buildExplanationSentence(result: ExplainResponse): string {
+  const { decision, evidence, live, ignored, conflicts } = result;
+  const evSet = new Set(evidence);
+  const citedLive = live.filter((r) => evSet.has(r.id));
+
+  if (decision === 'ineligible') {
+    const citedPairs = collectEvaluatedPairs(citedLive);
+    const failedPairs = citedPairs
+      .filter((p) => p.status === 'not_met')
+      .sort((a, b) => Number(b.exactMatch) - Number(a.exactMatch));
+
+    if (failedPairs.length > 0) {
+      return formatIneligiblePair(failedPairs[0]);
+    }
+
+    // Check across all live records only if both records are actually cited in evidence
+    // (handled above), so never pair two policy records as a fallback.
+    const sameCriterionPair = citedPairs.find((p) => p.exactMatch);
+    if (sameCriterionPair) {
+      return formatIneligiblePair(sameCriterionPair);
+    }
+
+    return `Ineligible: proven disqualified using ${evidence.join(', ')}.`;
+  }
+
+  if (decision === 'eligible') {
+    const metPairs = collectEvaluatedPairs(citedLive).filter((p) => p.status === 'met');
+    const seenCriteria = new Set<string>();
+    const metParts: string[] = [];
+    for (const pair of metPairs) {
+      if (seenCriteria.has(pair.policyCriterion)) continue;
+      seenCriteria.add(pair.policyCriterion);
+      metParts.push(formatEligiblePair(pair));
+    }
+
+    const uniqueIgnoredIds = Array.from(new Set(ignored.map((i) => i.id)));
+    const ignoredNote =
+      uniqueIgnoredIds.length > 0
+        ? ` Ignored ${uniqueIgnoredIds.length} superseded or non-authoritative ${uniqueIgnoredIds.length === 1 ? 'record' : 'records'} (${uniqueIgnoredIds.join(', ')}).`
+        : '';
+
+    if (metParts.length > 0) {
+      const policyIds = Array.from(
+        new Set(citedLive.filter(isPolicyRecord).map((r) => r.id)),
+      );
+      const policyPhrase = policyIds.length > 0 ? ` under ${policyIds.join(', ')}` : '';
+      return `Eligible${policyPhrase}: ${metParts.join('; ')}.${ignoredNote}`;
+    }
+
+    return `Eligible: all authoritative criteria are satisfied by ${evidence.join(', ')}.${ignoredNote}`;
+  }
+
+  // insufficient_info
+  if (conflicts.length > 0) {
+    const first = conflicts[0];
+    return `Insufficient info: equal-authority conflict on ${formatPossessive(first.subject)} ${formatField(first.field)} between ${first.ids.join(' and ')}.`;
+  }
+
+  const livePolicies = live.filter(isPolicyRecord);
+  const livePolicyIds = Array.from(new Set(livePolicies.map((r) => r.id)));
+  if (livePolicyIds.length === 0) {
+    return 'Insufficient info: no authoritative final policy was found for the requested drive.';
+  }
+
+  const liveFactCriteria = new Set<CanonicalCriterion>();
+  for (const r of live) {
+    if (!isStudentFactRecord(r)) continue;
+    const c = toCanonicalCriterion(r.field);
+    if (c) liveFactCriteria.add(c);
+  }
+
+  const missingFields: string[] = [];
+  const seenMissing = new Set<CanonicalCriterion>();
+  for (const policy of livePolicies) {
+    const c = toCanonicalCriterion(policy.field);
+    if (!c || seenMissing.has(c)) continue;
+    if (liveFactCriteria.has(c)) continue;
+    // Cross-scale CGPA <-> percentage counts as present if scale is explicit
+    if (
+      (c === 'cgpa' && liveFactCriteria.has('percentage')) ||
+      (c === 'percentage' && liveFactCriteria.has('cgpa'))
+    ) {
+      continue;
+    }
+    seenMissing.add(c);
+    missingFields.push(missingLabelForCriterion(c));
+  }
+
+  if (missingFields.length > 0) {
+    return `Insufficient info: missing an authoritative student record for ${formatList(missingFields, 'and')} required by ${livePolicyIds.join(', ')}.`;
+  }
+
+  return `Insufficient info: not enough unambiguous official evidence to decide (citing ${evidence.join(', ') || 'none'}).`;
+}
+
+
+===== FILE: src/ui/useHashRoute.ts =====
+import { useCallback, useEffect, useState } from 'react';
+
+export type AppRoute = '/' | '/workbench' | '/how-it-works';
+
+export function parseHashRoute(hash: string): AppRoute {
+  const cleaned = hash.replace(/^#/, '').split('?')[0].replace(/\/+$/, '') || '/';
+  if (cleaned === '/workbench') return '/workbench';
+  if (cleaned === '/how-it-works') return '/how-it-works';
+  return '/';
+}
+
+export function useHashRoute(): {
+  route: AppRoute;
+  navigate: (target: AppRoute) => void;
+} {
+  const [route, setRoute] = useState<AppRoute>(() => {
+    if (typeof window === 'undefined') return '/';
+    return parseHashRoute(window.location.hash);
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (!window.location.hash) {
+      window.history.replaceState(null, '', '#/');
+    }
+
+    function onHashChange() {
+      const next = parseHashRoute(window.location.hash);
+      setRoute(next);
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+    }
+
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const navigate = useCallback((target: AppRoute) => {
+    if (typeof window === 'undefined') return;
+    const nextHash = `#${target}`;
+    if (window.location.hash === nextHash) {
+      setRoute(target);
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      return;
+    }
+    window.location.hash = nextHash;
+  }, []);
+
+  return { route, navigate };
+}

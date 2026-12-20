@@ -1,0 +1,314 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-sans: "Manrope", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: #05070b;
+    color: #e2e8f0;
+    color-scheme: dark;
+  }
+
+  body {
+    overflow-x: hidden;
+    background-color: #05070b;
+    min-height: 100vh;
+    font-size: 14px;
+  }
+
+  button,
+  [role="button"],
+  select {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  /* Crisp sharp scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.35) #070b11;
+  }
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #070b11;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(100, 116, 139, 0.35);
+    border-radius: 1px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(148, 163, 184, 0.55);
+  }
+}
+
+/* Faint 24px architectural grid inside console panels */
+.bg-console-grid {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Flat engineered panel */
+.console-panel {
+  position: relative;
+  background-color: #0a0f16;
+  border: 1px solid rgba(51, 65, 85, 0.6);
+  border-radius: 2px;
+}
+
+.console-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border-bottom: 1px solid rgba(51, 65, 85, 0.6);
+  background-color: #070b11;
+  padding: 0.5rem 0.75rem;
+}
+
+/* Subtle corner bracket ticks for primary panels */
+.console-corners::before,
+.console-corners::after {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.console-corners::before {
+  top: -1px;
+  left: -1px;
+  border-top: 2px solid rgba(16, 185, 129, 0.65);
+  border-left: 2px solid rgba(16, 185, 129, 0.65);
+}
+
+.console-corners::after {
+  bottom: -1px;
+  right: -1px;
+  border-bottom: 2px solid rgba(16, 185, 129, 0.65);
+  border-right: 2px solid rgba(16, 185, 129, 0.65);
+}
+
+/* Uppercase mono labels (10-11px, tracking-widest) */
+.console-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgb(148 163 184);
+}
+
+.console-label-sm {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: rgb(148 163 184);
+}
+
+/* Sharp console buttons */
+.btn-console-primary {
+  background-color: #10b981;
+  border: 1px solid #34d399;
+  border-radius: 2px;
+  color: #03110c;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.btn-console-primary:hover:not(:disabled) {
+  background-color: #34d399;
+  box-shadow: 0 0 16px -4px rgba(16, 185, 129, 0.65);
+}
+
+.btn-console-secondary {
+  background-color: #0a0f16;
+  border: 1px solid rgba(71, 85, 105, 0.75);
+  border-radius: 2px;
+  color: #e2e8f0;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.btn-console-secondary:hover:not(:disabled) {
+  background-color: #111926;
+  border-color: rgba(148, 163, 184, 0.6);
+  color: #ffffff;
+}
+
+/* Functional status dot indicator glow */
+.status-dot-emerald {
+  background-color: #10b981;
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.85);
+}
+
+.status-dot-rose {
+  background-color: #f43f5e;
+  box-shadow: 0 0 8px rgba(244, 63, 94, 0.8);
+}
+
+.status-dot-amber {
+  background-color: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
+}
+
+.status-dot-sky {
+  background-color: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.75);
+}
+
+.status-dot-slate {
+  background-color: #64748b;
+}
+
+/* Functional animations ONLY: scan line, blinking cursor, status dot pulse */
+@keyframes console-dot-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.animate-status-pulse {
+  animation: console-dot-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes console-cursor-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-cursor-blink {
+  animation: console-cursor-blink 1.05s steps(1, end) infinite;
+}
+
+@keyframes console-scan-sweep {
+  0% {
+    transform: translateY(-20px);
+    opacity: 0;
+  }
+  8% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(310px);
+    opacity: 0;
+  }
+}
+
+.animate-console-scan {
+  animation: console-scan-sweep 4.2s linear infinite;
+}
+
+@keyframes console-settle {
+  0% {
+    opacity: 0.4;
+    transform: translateY(3px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-console-settle {
+  animation: console-settle 160ms ease-out both;
+}
+
+@keyframes shimmer-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.console-skeleton {
+  position: relative;
+  overflow: hidden;
+  background: rgba(30, 41, 59, 0.35);
+  border: 1px solid rgba(51, 65, 85, 0.45);
+}
+
+.console-skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(16, 185, 129, 0.08) 50%,
+    transparent 100%
+  );
+  animation: shimmer-slide 1.25s linear infinite;
+}
+
+@keyframes toast-slide {
+  0% {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-toast-in {
+  animation: toast-slide 150ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-status-pulse,
+  .animate-cursor-blink,
+  .animate-console-scan,
+  .animate-console-settle,
+  .console-skeleton::after,
+  .animate-toast-in {
+    animation: none !important;
+  }
+  .animate-console-scan {
+    opacity: 0 !important;
+  }
+}
